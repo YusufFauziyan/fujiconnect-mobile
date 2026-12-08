@@ -1,0 +1,47 @@
+name: fujiconnect
+description: "FujiConnect mobile: Bluetooth remote, Wi-Fi photo transfer and live view for Fujifilm X cameras. Not affiliated with FUJIFILM."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.11.4
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_blue_plus: ^2.3.16
+  gal: ^3.0.1
+  share_plus: ^13.3.1
+  shared_preferences: ^2.5.6
+  wifi_iot: ^0.3.19+3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/docs/
+    # MI-GAN eraser (precompiled Core ML; tool/migan_convert.py). Flutter bundles only files
+    # directly in a listed folder, so every folder of the .mlmodelc is listed.
+    - assets/models/MIGAN.mlmodelc/
+    - assets/models/MIGAN.mlmodelc/weights/
+    - assets/models/MIGAN.mlmodelc/analytics/
+    - assets/models/MIGAN-LICENSE.txt
+  shaders:
+    - shaders/adjust.frag
+
+  # Geist and Playfair Display (SIL Open Font License 1.1), converted from the web app's
+  # @fontsource-variable packages; bundled so the app never fetches fonts at runtime.
+  fonts:
+    - family: Geist
+      fonts:
+        - asset: assets/fonts/geist.ttf
+    - family: Geist Mono
+      fonts:
+        - asset: assets/fonts/geist-mono.ttf
+    - family: Playfair Display
+      fonts:
+        - asset: assets/fonts/playfair-display.ttf
