@@ -149,6 +149,44 @@ import Vision
             DispatchQueue.main.async { result(FlutterStandardTypedData(bytes: data)) }
           }
         }
+      case "facesPending", "scanFaces", "faceGroups":
+        let args = (call.arguments as? [String: Any]) ?? [:]
+        let ids = (args["ids"] as? [String]) ?? []
+        FaceStore.queue.async {
+          if FaceIndex.model == nil { FaceIndex.model = AppDelegate.faceModel }
+          let out: Any?
+          switch call.method {
+          case "facesPending": out = ids.filter { FaceStore.byPhoto[$0] == nil }
+          case "scanFaces":
+            var done: [String] = []
+            if let images = args["images"] as? [String: FlutterStandardTypedData] {
+              // Drive thumbnails: already upright JPEGs.
+              for (id, data) in images {
+                guard let src = CGImageSourceCreateWithData(data.data as CFData, nil),
+                  let cg = CGImageSourceCreateImageAtIndex(src, 0, nil)
+                else { continue }
+                FaceStore.record(id, FaceIndex.faces(in: cg))
+                done.append(id)
+              }
+            } else {
+              for id in ids {
+                guard let cg = self.uprightThumb(id) else { continue }  // iCloud only: try another time
+                FaceStore.record(id, FaceIndex.faces(in: cg))
+                done.append(id)
+              }
+            }
+            out = done
+          default:
+            FaceStore.saveIfNeeded()
+            out = FaceStore.groups(ids)
+          }
+          DispatchQueue.main.async { result(out) }
+        }
+      case "openUrl":
+        if let s = (call.arguments as? [String: Any])?["url"] as? String, let url = URL(string: s) {
+          UIApplication.shared.open(url)
+        }
+        result(nil)
       case "getAssetMeta":
         guard
           let args = call.arguments as? [String: Any],
@@ -253,6 +291,8 @@ import Vision
           // ponytail: detection stays on the un-erased photo; erasing a person leaves their mask stale.
           let masks = regions == nil ? nil : AppDelegate.masks(for: up, key: maskKey)
           up = AppDelegate.erased(up, params["erase"], key: maskKey)
+          // Live previews while a slider moves render a smaller copy (blur sizes scale with it).
+          if let work = args["workSide"] as? Int, work > 0 { up = Pipeline.fit(up, maxSide: CGFloat(work)) }
           var ci = Pipeline.render(up, params, regions: regions, masks: masks)
           if let c = params["crop"] as? [NSNumber], c.count == 4 {
             ci = Pipeline.crop(ci, c.map { CGFloat($0.doubleValue) })
@@ -430,6 +470,21 @@ import Vision
   static let ciContext = CIContext()
 
   /// MI-GAN eraser model, bundled as a Flutter asset (precompiled .mlmodelc); nil before iOS 15.
+  /// SFace face embedding for People (Apache-2.0, OpenCV Zoo); nil leaves People as "has a face" only.
+  static let faceModel: MLModel? = {
+    guard #available(iOS 15, *) else { return nil }
+    let key = FlutterDartProject.lookupKey(forAsset: "assets/models/SFace.mlmodelc")
+    guard let path = Bundle.main.path(forResource: key, ofType: nil) else { return nil }
+    let config = MLModelConfiguration()
+    config.computeUnits = .all
+    do {
+      return try MLModel(contentsOf: URL(fileURLWithPath: path), configuration: config)
+    } catch {
+      NSLog("SFace failed to load: \(error)")
+      return nil
+    }
+  }()
+
   static let eraseModel: MLModel? = {
     guard #available(iOS 15, *) else { return nil }
     let key = FlutterDartProject.lookupKey(forAsset: "assets/models/MIGAN.mlmodelc")
@@ -1197,13 +1252,22 @@ enum Pipeline {
     let adaptive = (base["adaptive"] as? Bool) ?? false
     let strength = base["strength"] != nil ? number(base["strength"]) : 0.8
     let strengthRatio = base["strength"] != nil ? max(0.0, min(1.25, strength / 0.8)) : 1.0
+    // Signature filters render their own look; Adjust changes made on top of them arrive as
+    // `extra` (the difference from the filter's own settings) and are graded over the result.
+    func withExtra(_ img: CIImage) -> CIImage {
+      guard let extra = base["extra"] as? [String: Any] else { return img }
+      return grade(img, extra).cropped(to: e)
+    }
     if let model = base["lutModel"] as? String,
       ["ricoh", "film_flash", "g7x", "flash_glow"].contains(model)
     {
-      return renderProFilter(up, model: model, masks: masks, strength: strength)
+      return withExtra(renderProFilter(up, model: model, masks: masks, strength: strength))
     }
     if base["lutModel"] as? String == "aceng_flash" {
-      return renderAcengFlash(up, masks: masks, strength: strength)
+      return withExtra(renderAcengFlash(up, masks: masks, strength: strength))
+    }
+    if base["lutModel"] as? String == "dreamy" {
+      return withExtra(renderDreamy(up, masks: masks, strength: strength))
     }
     guard let r = regions, let masks = masks else {
       if adaptive {
@@ -1548,6 +1612,80 @@ enum Pipeline {
     out = blend(grade(up, ["tint": 0.10 * k, "saturation": 0.12 * k, "curveLut": lutFrom5([0.0, 0.27, 0.52, 0.76, 0.96])]), over: out, mask: m.lips)
     return out.cropped(to: e)
   }
+
+  /// Dreamy: soft pastel daydream. Milky lifted blacks and compressed whites, a peach-pink cast
+  /// (lavender in the shadows), blue skies turned lavender-pink, muted warm greens, then an Orton
+  /// glow (a blurred, brightened copy screened over the photo) and gently smoothed skin. The colour
+  /// part is one hand-built 3D LUT ([dreamyCube]); shaped after a user-supplied before/after.
+  static func renderDreamy(_ up: CIImage, masks: Masks?, strength: Double) -> CIImage {
+    let e = up.extent
+    let k = max(0.0, min(1.25, strength / 0.8))
+    guard k > 0.001 else { return up }
+    let side = Double(max(e.width, e.height))
+    var out = up
+    if let masks {
+      let m = masks.scaled(to: e)
+      out = blend(smoothed(up, mask: m.skin, amount: 0.30 * k), over: up, mask: m.skin)
+    }
+    out = applyCube(out, data: dreamyCube, alpha: min(1.0, k), n: 33)
+    // Orton glow: a wide blur, brightened, screened over the photo; plus a touch of soft focus.
+    let blurred = out.clampedToExtent().applyingGaussianBlur(sigma: max(3.0, side * 0.012)).cropped(to: e)
+    let glow = grade(blurred, ["curveLut": lutFrom5([0.0, 0.32, 0.64, 0.88, 1.0])])
+    let screened = glow.applyingFilter("CIScreenBlendMode", parameters: [kCIInputBackgroundImageKey: out])
+    out = mix(screened, over: out, amount: 0.34 * min(1.15, k))
+    out = mix(blurred, over: out, amount: 0.10 * min(1.15, k))
+    return out.cropped(to: e)
+  }
+
+  /// `top` over `bottom` at a constant opacity.
+  static func mix(_ top: CIImage, over bottom: CIImage, amount: Double) -> CIImage {
+    let a = max(0.0, min(1.0, amount))
+    guard a > 0.001 else { return bottom }
+    let w = CIImage(color: CIColor(red: a, green: a, blue: a)).cropped(to: bottom.extent)
+    return blend(top, over: bottom, mask: w)
+  }
+
+  /// The Dreamy colour transform as a 33³ RGBA float cube (red fastest), built once.
+  static let dreamyCube: Data = {
+    let n = 33
+    var cube = [Float](repeating: 1, count: n * n * n * 4)
+    func smooth(_ a: Double, _ b: Double, _ x: Double) -> Double {
+      let t = max(0, min(1, (x - a) / (b - a)))
+      return t * t * (3 - 2 * t)
+    }
+    for bi in 0..<n {
+      for gi in 0..<n {
+        for ri in 0..<n {
+          let r = Double(ri) / Double(n - 1), g = Double(gi) / Double(n - 1), b = Double(bi) / Double(n - 1)
+          let y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+          // Colour kept (the haze and glow make it pastel).
+          var cr = (r - y) * 1.0, cg = (g - y) * 1.0, cb = (b - y) * 1.0
+          // Blue (sky) towards lavender-pink; green towards a muted warm yellow-green.
+          let blue = max(0, b - max(r, g)), green = max(0, g - max(r, b))
+          cr += blue * 0.65 + green * 0.22
+          cg += blue * 0.05 - green * 0.12
+          cb -= blue * 0.25
+          // Milky tone: blacks lifted (the glow lifts them further), whites held down, brighter mids.
+          let t = 0.06 + 0.82 * (1 - pow(1 - y, 1.45))
+          // Peach-pink in the light, lavender in the shadows.
+          cr += 0.10 * t + 0.02 * (1 - t)
+          cg += -0.05 * t
+          cb += -0.13 * t + 0.02 * (1 - t)
+          // Highlights stay pastel and drift to a pink-white haze.
+          let h = smooth(0.62, 1.0, t)
+          let fade = 1 - 0.35 * h
+          var o = (t + cr * fade, t + cg * fade, t + cb * fade)
+          let haze = 0.18 * h
+          o = (o.0 + (0.975 - o.0) * haze, o.1 + (0.885 - o.1) * haze, o.2 + (0.895 - o.2) * haze)
+          let i = ((bi * n + gi) * n + ri) * 4
+          cube[i] = Float(max(0, min(1, o.0)))
+          cube[i + 1] = Float(max(0, min(1, o.1)))
+          cube[i + 2] = Float(max(0, min(1, o.2)))
+        }
+      }
+    }
+    return cube.withUnsafeBufferPointer { Data(buffer: $0) }
+  }()
 
   static func addBloom(_ img: CIImage, radius: Double, intensity: Double) -> CIImage {
     guard intensity > 0.001, let f = CIFilter(name: "CIBloom") else { return img }
@@ -1964,3 +2102,302 @@ enum Pipeline {
   }
 }
 // MARK: - END PIPELINE
+
+// MARK: - BEGIN FACES (also compiled by tool/faces_check.sh)
+
+/// On-device "People": finds faces (Vision), aligns each to the ArcFace 5-point template, embeds it
+/// with SFace (Apache-2.0, OpenCV Zoo; tool/sface_convert.py) and groups embeddings by cosine
+/// similarity. ponytail: greedy centroid grouping, so twins/look-alikes can merge and one person can
+/// split across very different looks; a "merge people" action if that matters.
+enum FaceIndex {
+  /// Min average face-to-face similarity between two clusters to call them one person. Tuned with
+  /// tool/faces_check.sh on three Drive sets (2, 6 and ~13 people): 0.35 merged look-alikes in the
+  /// big set, 0.45 split people more; 0.4 kept each group one person.
+  static var minSimilarity: Float = 0.4
+  /// Faces turned further than this (|yaw|, radians; Vision reports 45° steps) aren't grouped.
+  static let maxYaw: Float = 1.0
+  /// Groups smaller than this are left out of the person list (1: everyone, as asked).
+  static let minGroup = 1
+  /// Scan size: 1024 px keeps faces in group shots big enough to recognise.
+  static let scanSide: CGFloat = 1024
+
+  static var model: MLModel?  // set by the app (and the Mac harness)
+
+  struct Face {
+    var print: [Float]  // L2-normalised SFace embedding; empty when the face can't be grouped
+    var crop: Data  // small JPEG for the avatar
+  }
+
+  /// ArcFace template for a 112 px face: eyes, nose tip, mouth corners (y down).
+  private static let template: [CGPoint] = [
+    CGPoint(x: 38.2946, y: 51.6963), CGPoint(x: 73.5318, y: 51.5014), CGPoint(x: 56.0252, y: 71.7366),
+    CGPoint(x: 41.5493, y: 92.3655), CGPoint(x: 70.7299, y: 92.2041),
+  ]
+
+  /// Faces in an upright image, ignoring tiny background ones (under 4% of the image).
+  static func faces(in cg: CGImage) -> [Face] {
+    let req = VNDetectFaceLandmarksRequest()
+    try? VNImageRequestHandler(cgImage: cg, orientation: .up).perform([req])
+    let W = CGFloat(cg.width), H = CGFloat(cg.height)
+    return (req.results ?? []).compactMap { o in
+      let b = o.boundingBox
+      guard b.width >= 0.04 || b.height >= 0.04 else { return nil }
+      let side = max(b.width * W, b.height * H) * 1.2
+      let r = CGRect(x: b.midX * W - side / 2, y: (1 - b.midY) * H - side / 2, width: side, height: side)
+        .intersection(CGRect(x: 0, y: 0, width: W, height: H)).integral
+      let jpeg = cg.cropping(to: r).flatMap { jpegData($0, maxSide: 120) } ?? Data()
+      guard abs(o.yaw?.floatValue ?? 0) <= maxYaw, let print = embed(cg, o) else { return Face(print: [], crop: jpeg) }
+      return Face(print: print, crop: jpeg)
+    }
+  }
+
+  /// SFace embedding of one detected face, or nil without landmarks/model or for an upside-down fit.
+  static func embed(_ cg: CGImage, _ o: VNFaceObservation) -> [Float]? {
+    guard let model, let lm = o.landmarks, let le = lm.leftPupil, let re = lm.rightPupil,
+      let nose = lm.noseCrest ?? lm.nose, let lips = lm.outerLips
+    else { return nil }
+    let W = CGFloat(cg.width), H = CGFloat(cg.height)
+    func pts(_ r: VNFaceLandmarkRegion2D) -> [CGPoint] {
+      r.pointsInImage(imageSize: CGSize(width: W, height: H)).map { CGPoint(x: $0.x, y: H - $0.y) }
+    }
+    let eyes = (pts(le) + pts(re)).sorted { $0.x < $1.x }
+    let mouth = pts(lips).sorted { $0.x < $1.x }
+    guard let l = eyes.first, let r = eyes.last, let tip = pts(nose).max(by: { $0.y < $1.y }),
+      let ml = mouth.first, let mr = mouth.last, (ml.y + mr.y) / 2 > (l.y + r.y) / 2  // eyes above mouth
+    else { return nil }
+    // Least-squares similarity transform (rotation, scale, shift) from the 5 points to the template.
+    let src = [l, r, tip, ml, mr]
+    let n = CGFloat(src.count)
+    let pc = CGPoint(x: src.map(\.x).reduce(0, +) / n, y: src.map(\.y).reduce(0, +) / n)
+    let qc = CGPoint(x: template.map(\.x).reduce(0, +) / n, y: template.map(\.y).reduce(0, +) / n)
+    var a: CGFloat = 0, bb: CGFloat = 0, d: CGFloat = 0
+    for (p, q) in zip(src, template) {
+      let px = p.x - pc.x, py = p.y - pc.y, qx = q.x - qc.x, qy = q.y - qc.y
+      a += px * qx + py * qy
+      bb += px * qy - py * qx
+      d += px * px + py * py
+    }
+    guard d > 0 else { return nil }
+    a /= d
+    bb /= d
+    let t = CGAffineTransform(a: a, b: bb, c: -bb, d: a, tx: qc.x - (a * pc.x - bb * pc.y), ty: qc.y - (bb * pc.x + a * pc.y))
+    var px = [UInt8](repeating: 0, count: 112 * 112 * 4)
+    guard let ctx = CGContext(data: &px, width: 112, height: 112, bitsPerComponent: 8, bytesPerRow: 112 * 4,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { return nil }
+    // CG is y-up: flip to image space, map with the transform, then draw the (y-up) source.
+    ctx.translateBy(x: 0, y: 112)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.concatenate(t)
+    ctx.translateBy(x: 0, y: H)
+    ctx.scaleBy(x: 1, y: -1)
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: W, height: H))
+    guard let input = try? MLMultiArray(shape: [1, 3, 112, 112], dataType: .float32) else { return nil }
+    let ptr = input.dataPointer.bindMemory(to: Float32.self, capacity: 3 * 112 * 112)
+    let plane = 112 * 112
+    for i in 0..<plane {  // BGR, 0..255, as SFace was trained (OpenCV)
+      ptr[i] = Float32(px[i * 4 + 2])
+      ptr[plane + i] = Float32(px[i * 4 + 1])
+      ptr[2 * plane + i] = Float32(px[i * 4])
+    }
+    guard let feats = try? MLDictionaryFeatureProvider(dictionary: ["data": input]),
+      let out = try? model.prediction(from: feats).featureValue(for: "embedding")?.multiArrayValue
+    else { return nil }
+    var v = (0..<out.count).map { out[$0].floatValue }
+    let norm = v.reduce(0) { $0 + $1 * $1 }.squareRoot()
+    guard norm > 0 else { return nil }
+    for i in v.indices { v[i] /= norm }
+    return v
+  }
+
+  static func similarity(_ a: [Float], _ b: [Float]) -> Float {
+    var s: Float = 0
+    for i in 0..<min(a.count, b.count) { s += a[i] * b[i] }
+    return s
+  }
+
+  /// Similarity for the first, tight pass (near-duplicate shots of one face).
+  static var tightSimilarity: Float = 0.6
+
+  /// Groups embeddings into people, largest first (indices into [prints]). Two passes so the result
+  /// doesn't depend on photo order: tight clusters first (a face joins one only above
+  /// [tightSimilarity]), then the two most similar clusters merge, again
+  /// and again, while their average face-to-face similarity stays above [minSimilarity].
+  static func group(_ prints: [[Float]]) -> [[Int]] {
+    // 1. Tight clusters.
+    var members: [[Int]] = []
+    var sums: [[Float]] = []
+    var means: [[Float]] = []
+    func unit(_ v: [Float]) -> [Float] {
+      let n = v.reduce(0) { $0 + $1 * $1 }.squareRoot()
+      return n > 0 ? v.map { $0 / n } : v
+    }
+    for (i, p) in prints.enumerated() {
+      var best = (-1, -Float.infinity)
+      for (k, m) in means.enumerated() {
+        let s = similarity(p, m)
+        if s > best.1 { best = (k, s) }
+      }
+      if best.0 >= 0 && best.1 >= tightSimilarity {
+        members[best.0].append(i)
+        sums[best.0] = zip(sums[best.0], p).map(+)
+        means[best.0] = unit(sums[best.0])
+      } else {
+        members.append([i])
+        sums.append(p)
+        means.append(p)
+      }
+    }
+    // 2. Merge the most similar pair while it's similar enough. Each cluster remembers its most
+    // similar partner, so a merge only rescans the rows that pointed at the merged pair.
+    let k = means.count
+    var alive = [Bool](repeating: true, count: k)
+    var partner = [Int](repeating: -1, count: k)
+    var partnerSim = [Float](repeating: -.infinity, count: k)
+    // Average linkage: the mean similarity over every pair of faces across two clusters, which is
+    // sum(A)·sum(B) / (|A|·|B|). Unlike comparing mean faces, it doesn't drift as clusters grow (big
+    // clusters' mean faces look generic and snowballed different people together).
+    func link(_ a: Int, _ c: Int) -> Float {
+      similarity(sums[a], sums[c]) / Float(members[a].count * members[c].count)
+    }
+    func rescan(_ a: Int) {
+      partner[a] = -1
+      partnerSim[a] = -.infinity
+      for c in 0..<k where alive[c] && c != a {
+        let s = link(a, c)
+        if s > partnerSim[a] { (partner[a], partnerSim[a]) = (c, s) }
+      }
+    }
+    for a in 0..<k { rescan(a) }
+    while true {
+      var a = -1
+      for i in 0..<k where alive[i] && partner[i] >= 0 && (a < 0 || partnerSim[i] > partnerSim[a]) { a = i }
+      guard a >= 0, partnerSim[a] >= minSimilarity else { break }
+      let b = partner[a]
+      members[a] += members[b]
+      sums[a] = zip(sums[a], sums[b]).map(+)
+      alive[b] = false
+      rescan(a)
+      for c in 0..<k where alive[c] && c != a {
+        if partner[c] == a || partner[c] == b {
+          rescan(c)
+        } else {
+          let s = link(c, a)
+          if s > partnerSim[c] { (partner[c], partnerSim[c]) = (a, s) }
+        }
+      }
+    }
+    return (0..<k).filter { alive[$0] }.map { members[$0].sorted() }.sorted { $0.count > $1.count }
+  }
+
+  static func jpegData(_ cg: CGImage, maxSide: CGFloat) -> Data? {
+    let s = min(1, maxSide / CGFloat(max(cg.width, cg.height)))
+    let w = max(1, Int(CGFloat(cg.width) * s)), h = max(1, Int(CGFloat(cg.height) * s))
+    guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    else { return nil }
+    ctx.interpolationQuality = .high
+    ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+    guard let out = ctx.makeImage() else { return nil }
+    let data = NSMutableData()
+    guard let dest = CGImageDestinationCreateWithData(data, "public.jpeg" as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(dest, out, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+    return CGImageDestinationFinalize(dest) ? data as Data : nil
+  }
+}
+
+// MARK: - END FACES
+
+extension AppDelegate {
+  /// The photo's on-device scan-size thumbnail, drawn upright (face boxes and crops need upright pixels).
+  func uprightThumb(_ id: String) -> CGImage? {
+    guard let asset = asset(id) else { return nil }
+    let opts = PHImageRequestOptions()
+    opts.isSynchronous = true
+    opts.isNetworkAccessAllowed = false
+    opts.deliveryMode = .highQualityFormat
+    opts.resizeMode = .fast
+    var image: UIImage?
+    imageManager.requestImage(
+      for: asset, targetSize: CGSize(width: FaceIndex.scanSide, height: FaceIndex.scanSide), contentMode: .aspectFit,
+      options: opts
+    ) { img, _ in image = img }
+    guard let image else { return nil }
+    if image.imageOrientation == .up, let cg = image.cgImage { return cg }
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    return UIGraphicsImageRenderer(size: image.size, format: format).image { _ in
+      image.draw(in: CGRect(origin: .zero, size: image.size))
+    }.cgImage
+  }
+}
+
+/// Faces found per photo (local asset id or Drive file id), kept in Application Support so each
+/// photo is scanned once. Face prints never leave the phone and are never logged. Use on [queue].
+enum FaceStore {
+  static let queue = DispatchQueue(label: "dev.fujiconnect.faces", qos: .utility)
+  private static let url: URL = {
+    let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    try? FileManager.default.removeItem(at: dir.appendingPathComponent("faces.plist"))  // v1: Vision prints
+    return dir.appendingPathComponent("faces-sface.plist")
+  }()
+  private struct Stored: Codable { var print: Data; var crop: Data }  // print: raw Float32s
+  private static var dirty = false
+
+  static var byPhoto: [String: [FaceIndex.Face]] = {
+    guard let data = try? Data(contentsOf: url),
+      let raw = try? PropertyListDecoder().decode([String: [Stored]].self, from: data)
+    else { return [:] }
+    return raw.mapValues {
+      $0.map { FaceIndex.Face(print: $0.print.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }, crop: $0.crop) }
+    }
+  }()
+
+  static func record(_ id: String, _ faces: [FaceIndex.Face]) {
+    byPhoto[id] = faces
+    dirty = true
+  }
+
+  /// Writes the cache if anything changed (called with each group refresh, not every batch). Kept
+  /// out of iCloud/iTunes backups: face data stays on this phone.
+  static func saveIfNeeded() {
+    guard dirty else { return }
+    dirty = false
+    let raw = byPhoto.mapValues { $0.map { Stored(print: $0.print.withUnsafeBufferPointer { Data(buffer: $0) }, crop: $0.crop) } }
+    let enc = PropertyListEncoder()
+    enc.outputFormat = .binary
+    guard (try? enc.encode(raw).write(to: url, options: .atomic)) != nil else { return }
+    var u = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? u.setResourceValues(values)
+  }
+
+  /// For these photos: which show a face, and the people (big enough groups) with a cover face.
+  static func groups(_ ids: [String]) -> [String: Any] {
+    var withFaces: [String] = []
+    var prints: [[Float]] = []
+    var owners: [(id: String, crop: Data)] = []
+    for id in ids {
+      guard let faces = byPhoto[id], !faces.isEmpty else { continue }
+      withFaces.append(id)
+      for f in faces where !f.print.isEmpty {
+        prints.append(f.print)
+        owners.append((id, f.crop))
+      }
+    }
+    let people: [[String: Any]] = FaceIndex.group(prints).filter { $0.count >= FaceIndex.minGroup }.map { g in
+      var seen = Set<String>()
+      let photos = g.map { owners[$0].id }.filter { seen.insert($0).inserted }
+      // Cover: the face nearest the group's average, i.e. the most typical shot of this person.
+      let mean = g.reduce(into: [Float](repeating: 0, count: prints[g[0]].count)) { m, i in
+        for k in m.indices { m[k] += prints[i][k] / Float(g.count) }
+      }
+      let cover = g.max { FaceIndex.similarity(prints[$0], mean) < FaceIndex.similarity(prints[$1], mean) }!
+      return ["cover": FlutterStandardTypedData(bytes: owners[cover].crop), "ids": photos]
+    }
+    return ["withFaces": withFaces, "people": people]
+  }
+}

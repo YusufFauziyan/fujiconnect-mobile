@@ -42,10 +42,8 @@ class _EraseEditorState extends State<EraseEditor> {
   Offset _startOffset = Offset.zero;
   Offset _startFocal = Offset.zero;
 
-  Offset _clampOffset(Offset o, Size box) => Offset(
-    o.dx.clamp(box.width * (1 - _scale), 0.0),
-    o.dy.clamp(box.height * (1 - _scale), 0.0),
-  );
+  Offset _clampOffset(Offset o, Size box) =>
+      Offset(o.dx.clamp(box.width * (1 - _scale), 0.0), o.dy.clamp(box.height * (1 - _scale), 0.0));
 
   @override
   Widget build(BuildContext context) {
@@ -76,9 +74,11 @@ class _EraseEditorState extends State<EraseEditor> {
               if (d.pointerCount >= 2 || _zooming) {
                 _beginZoom(d.localFocalPoint);
               } else {
-                setState(() => _points
-                  ..clear()
-                  ..add(toNorm(d.localFocalPoint)));
+                setState(
+                  () => _points
+                    ..clear()
+                    ..add(toNorm(d.localFocalPoint)),
+                );
               }
             },
             onScaleUpdate: (d) {

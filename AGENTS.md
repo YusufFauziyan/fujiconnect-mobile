@@ -58,13 +58,23 @@ lib/protocol/ptpip.dart     Wi-Fi client: PTP/IP with USB-style containers, XApp
 lib/protocol/ble_fuji.dart  Bluetooth: pairing, shutter, camera Wi-Fi start (IND1 handling).
                             Port of ../web/src/lib/services/camera/fujifilm-ble.ts.
 lib/protocol/exif.dart      JPEG EXIF parsing (orientation, exposure metadata).
+lib/protocol/gdrive.dart    Public Google Drive folders via an API key (never log URLs: they
+                            carry the key). Read-only: nothing is written to Drive.
+lib/protocol/photo_editor.dart  Adjustments, filter presets, native render arguments.
 lib/app_state.dart          Shared state: Bluetooth link, Wi-Fi session lifecycle, background
                             reconnect, photo/thumbnail/orientation caches, the log.
 lib/screens/connect_screen.dart  Bluetooth + "Turn on camera Wi-Fi" flow, log view.
-lib/screens/photos_screen.dart   Gallery grid, viewer, downloads with progress, compression.
+lib/screens/photos_screen.dart   Camera / phone / Drive grids, viewers (filmstrip, EXIF, swipe up
+                                 to edit), People filter, downloads, compression.
+lib/screens/edit_photo_screen.dart  Editor: Filters, Adjust, Crop, Erase. The preview is the
+                                 native render (a smaller one while a slider is held).
+lib/screens/crop_editor.dart, erase_editor.dart, drive_screen.dart  Editor tools, Drive bar.
 lib/screens/remote_screen.dart   Remote tab launch pad + full-screen LiveCameraScreen.
 lib/screens/settings_screen.dart Download defaults (compressed/original, size %, quality).
-ios/Runner/AppDelegate.swift     Native JPEG compression channel.
+ios/Runner/AppDelegate.swift     Native side: photo library, JPEG compression, the filter
+                                 pipeline (PIPELINE block, checked on a Mac with
+                                 tool/ricoh_check.sh), MI-GAN eraser, People (FACES block, SFace;
+                                 tool/faces_check.sh). Face data stays on the phone, out of backups.
 test/ptpip_test.dart        Packet framing, decoding, and a full session against a mock camera.
 docs/KNOWN_ISSUES.md        Camera behaviour, issue log, debugging workflow.
 ```

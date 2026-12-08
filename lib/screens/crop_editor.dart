@@ -14,7 +14,7 @@ Rect cropForAspect(Size image, double? aspect) {
 }
 
 /// A crop frame over the photo: drag inside to move it, drag a corner to resize (keeping
-/// [aspect] when set). [child] is the full photo, drawn to fill the photo's own aspect ratio.
+/// [aspect] when set), or pinch anywhere with two fingers to resize and move it (keeps its shape). [child] is the full photo, drawn to fill the photo's own aspect ratio.
 class CropEditor extends StatefulWidget {
   const CropEditor({
     super.key,
@@ -42,6 +42,9 @@ class CropEditor extends StatefulWidget {
 class _CropEditorState extends State<CropEditor> {
   int? _corner; // 0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left
   bool _moving = false;
+  bool _pinching = false; // stays set until every finger is up, so a leftover finger can't jump a corner
+  Rect _pinchStart = fullCrop;
+  Offset _pinchAnchor = Offset.zero; // focal point relative to the crop at pinch start (0..1)
 
   @override
   Widget build(BuildContext context) {
@@ -79,11 +82,44 @@ class _CropEditorState extends State<CropEditor> {
           if (_corner != null || _moving) widget.onStart?.call();
         }
 
-        void update(DragUpdateDetails d) {
+        void beginPinch(Offset focal) {
+          if (!_pinching) widget.onStart?.call();
+          _pinching = true;
+          _corner = null;
+          _moving = false;
+          final r = _pinchStart = widget.rect;
+          final f = toNorm(focal);
+          _pinchAnchor = Offset((f.dx - r.left) / r.width, (f.dy - r.top) / r.height);
+        }
+
+        void pinch(ScaleUpdateDetails d) {
+          final r = _pinchStart;
+          // Uniform scale in normalized space keeps the pixel aspect, so presets stay exact.
+          final maxK = [1 / r.width, 1 / r.height].reduce((a, b) => a < b ? a : b);
+          final minK = [_minSide / r.width, _minSide / r.height].reduce((a, b) => a > b ? a : b);
+          final k = d.scale.clamp(minK, maxK);
+          final w = r.width * k, h = r.height * k;
+          final f = toNorm(d.localFocalPoint);
+          widget.onChanged(
+            Rect.fromLTWH(
+              (f.dx - _pinchAnchor.dx * w).clamp(0.0, 1 - w),
+              (f.dy - _pinchAnchor.dy * h).clamp(0.0, 1 - h),
+              w,
+              h,
+            ),
+          );
+        }
+
+        void update(ScaleUpdateDetails d) {
+          if (d.pointerCount >= 2 && !_pinching) beginPinch(d.localFocalPoint);
+          if (_pinching) {
+            if (d.pointerCount >= 2) pinch(d);
+            return;
+          }
           final r = widget.rect;
           if (_moving) {
-            final dx = d.delta.dx / img.width;
-            final dy = d.delta.dy / img.height;
+            final dx = d.focalPointDelta.dx / img.width;
+            final dy = d.focalPointDelta.dy / img.height;
             widget.onChanged(
               Rect.fromLTWH(
                 (r.left + dx).clamp(0.0, 1 - r.width),
@@ -98,7 +134,7 @@ class _CropEditorState extends State<CropEditor> {
           if (c == null) return;
           // The opposite corner stays put; the dragged one follows the finger.
           final anchor = [r.bottomRight, r.bottomLeft, r.topLeft, r.topRight][c];
-          final m = toNorm(d.localPosition);
+          final m = toNorm(d.localFocalPoint);
           final sx = c == 1 || c == 2 ? 1.0 : -1.0; // direction from the anchor
           final sy = c == 2 || c == 3 ? 1.0 : -1.0;
           final roomX = sx > 0 ? 1 - anchor.dx : anchor.dx;
@@ -122,11 +158,18 @@ class _CropEditorState extends State<CropEditor> {
 
         return GestureDetector(
           behavior: HitTestBehavior.opaque,
-          onPanStart: (d) => start(d.localPosition),
-          onPanUpdate: update,
-          onPanEnd: (_) {
+          onScaleStart: (d) {
+            if (d.pointerCount >= 2 || _pinching) {
+              if (d.pointerCount >= 2) beginPinch(d.localFocalPoint);
+            } else {
+              start(d.localFocalPoint);
+            }
+          },
+          onScaleUpdate: update,
+          onScaleEnd: (d) {
             _corner = null;
             _moving = false;
+            if (d.pointerCount == 0) _pinching = false;
           },
           child: Stack(
             children: [

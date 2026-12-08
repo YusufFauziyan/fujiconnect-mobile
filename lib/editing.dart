@@ -79,15 +79,9 @@ final builtInPresets = <String, EditValues>{
     'saturation': -0.3,
     'warmth': -0.1,
   }),
-  'Punchy': EditValues(
-    {'contrast': 0.3, 'shadows': -0.15, 'saturation': 0.2},
-    [0, 0.2, 0.5, 0.8, 1],
-  ),
+  'Punchy': EditValues({'contrast': 0.3, 'shadows': -0.15, 'saturation': 0.2}, [0, 0.2, 0.5, 0.8, 1]),
   // Film & vintage
-  'Film': EditValues(
-    {'contrast': 0.1, 'warmth': 0.1, 'saturation': -0.1},
-    [0.06, 0.26, 0.5, 0.74, 0.96],
-  ),
+  'Film': EditValues({'contrast': 0.1, 'warmth': 0.1, 'saturation': -0.1}, [0.06, 0.26, 0.5, 0.74, 0.96]),
   'Retro': EditValues(
     {'warmth': 0.3, 'tint': 0.08, 'saturation': -0.2, 'fade': 0.3},
     [0.05, 0.25, 0.52, 0.77, 0.94],
@@ -101,10 +95,7 @@ final builtInPresets = <String, EditValues>{
   // Black & white
   'Mono': EditValues({'saturation': -1, 'contrast': 0.15}),
   'Mono Soft': EditValues({'saturation': -1, 'fade': 0.35, 'contrast': -0.1}),
-  'Noir': EditValues(
-    {'saturation': -1, 'contrast': 0.4, 'shadows': -0.2},
-    [0, 0.18, 0.5, 0.82, 1],
-  ),
+  'Noir': EditValues({'saturation': -1, 'contrast': 0.4, 'shadows': -0.2}, [0, 0.18, 0.5, 0.82, 1]),
 };
 
 /// The tone curve as a 256-entry lookup table (input level → output level), using monotone cubic

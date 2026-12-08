@@ -383,18 +383,41 @@ void _showMoreSheet(BuildContext context) {
               ),
               const Divider(height: 16),
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                padding: const EdgeInsets.fromLTRB(12, 6, 0, 6),
+                child: Row(
                   children: [
-                    Text(
-                      'Device identity: ${state.identity}',
-                      style: TextStyle(fontFamily: 'Geist Mono', fontSize: 12, color: t.mutedForeground),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'Device identity: ${state.identity}',
+                            style: TextStyle(
+                              fontFamily: 'Geist Mono',
+                              fontSize: 12,
+                              color: t.mutedForeground,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            'Bluetooth: ${bleName ?? 'Disconnected'} · Wi-Fi: ${wifiName ?? 'Disconnected'}',
+                            style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.72)),
+                          ),
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'Bluetooth: ${bleName ?? 'Disconnected'} · Wi-Fi: ${wifiName ?? 'Disconnected'}',
-                      style: TextStyle(fontSize: 12, color: scheme.onSurface.withValues(alpha: 0.72)),
+                    IconButton(
+                      tooltip: 'Source code on GitHub',
+                      onPressed: () => const MethodChannel('dev.fujiconnect/gallery').invokeMethod<void>(
+                        'openUrl',
+                        {'url': 'https://github.com/YusufFauziyan/fujiconnect-mobile'},
+                      ),
+                      icon: Image.asset(
+                        'assets/icons/github.png',
+                        width: 24,
+                        height: 24,
+                        color: scheme.onSurface,
+                      ),
                     ),
                   ],
                 ),

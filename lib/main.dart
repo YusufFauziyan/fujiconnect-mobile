@@ -17,9 +17,15 @@ import 'widgets/floating_bottom_nav.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  // MI-GAN eraser weights (MIT): its notice ships with them and shows on the licenses page.
+  // Bundled model weights: MI-GAN eraser (MIT) and SFace face embedding (Apache-2.0, OpenCV Zoo).
+  // Their notices ship with them and show on the licenses page.
   LicenseRegistry.addLicense(() async* {
-    yield LicenseEntryWithLineBreaks(['MI-GAN'], await rootBundle.loadString('assets/models/MIGAN-LICENSE.txt'));
+    yield LicenseEntryWithLineBreaks([
+      'MI-GAN',
+    ], await rootBundle.loadString('assets/models/MIGAN-LICENSE.txt'));
+    yield LicenseEntryWithLineBreaks([
+      'SFace',
+    ], await rootBundle.loadString('assets/models/SFace-LICENSE.txt'));
   });
   final state = AppState(await SharedPreferences.getInstance());
   final prevOnError = FlutterError.onError;
@@ -201,11 +207,6 @@ class _ShellState extends State<Shell> {
             onPressed: () =>
                 Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const DocsScreen())),
             icon: Icon(Icons.menu_book_outlined, size: 19, color: t.mutedForeground),
-          ),
-          IconButton(
-            tooltip: state.dark ? 'Light mode' : 'Dark mode',
-            onPressed: state.toggleDark,
-            icon: Icon(state.dark ? Icons.light_mode_outlined : Icons.dark_mode_outlined, size: 20),
           ),
           const SizedBox(width: 4),
         ],

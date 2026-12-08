@@ -8,6 +8,7 @@ import 'package:flutter/material.dart' hide Thumb;
 import 'package:flutter/services.dart';
 import 'package:gal/gal.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../app_state.dart';
 import '../main.dart';
@@ -15,6 +16,8 @@ import '../protocol/exif.dart';
 import '../protocol/ptpip.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import '../protocol/gdrive.dart';
+import 'drive_screen.dart';
 import 'edit_photo_screen.dart';
 import 'sort_sheet.dart';
 
@@ -203,6 +206,40 @@ List<_DayGroup<String>> _groupLocal(List<_LocalEntry> entries, LibrarySort sort)
   return map.values.toList();
 }
 
+/// Drive photos in the chosen order: date taken (EXIF), or "saved" as the date uploaded to Drive.
+List<DriveImage> _sortDrive(List<DriveImage> images, LibrarySort sort) {
+  final out = [...images];
+  int taken(DriveImage d) => d.taken?.millisecondsSinceEpoch ?? 0;
+  int uploaded(DriveImage d) => (d.uploaded ?? d.taken)?.millisecondsSinceEpoch ?? 0;
+  mergeSort(
+    out,
+    compare: switch (sort) {
+      LibrarySort.newest => (DriveImage a, DriveImage b) => taken(b).compareTo(taken(a)),
+      LibrarySort.oldest => (DriveImage a, DriveImage b) => taken(a).compareTo(taken(b)),
+      LibrarySort.recentlyAdded => (DriveImage a, DriveImage b) => uploaded(b).compareTo(uploaded(a)),
+      LibrarySort.oldestAdded => (DriveImage a, DriveImage b) => uploaded(a).compareTo(uploaded(b)),
+    },
+  );
+  return out;
+}
+
+/// Day groups for Drive photos (ids); by upload date the headers read "Uploaded …".
+List<_DayGroup<String>> _groupDrive(List<DriveImage> images, LibrarySort sort) {
+  final byAdded = _byAdded(sort);
+  final map = <String, _DayGroup<String>>{};
+  for (final d in images) {
+    final date = byAdded ? (d.uploaded ?? d.taken) : d.taken;
+    final day = _dayLabel(date);
+    final label = !byAdded
+        ? day
+        : day == 'Today' || day == 'Yesterday'
+        ? 'Uploaded ${day.toLowerCase()}'
+        : 'Uploaded $day';
+    (map[_dayKey(date)] ??= _DayGroup<String>(_dayKey(date), label, [])).items.add(d.id);
+  }
+  return map.values.toList();
+}
+
 class _DayGroup<T> {
   const _DayGroup(this.key, this.label, this.items);
   final String key;
@@ -255,10 +292,193 @@ class PhotosScreen extends StatefulWidget {
 
 class _PhotosScreenState extends State<PhotosScreen> {
   bool _previewingLocal = false;
+  bool _previewingDrive = false;
+  final _drive = DriveBrowser();
+  final _selectedDriveIds = <String>{};
   bool _loadingLocal = false;
   List<_LocalEntry> _localEntries = [];
   final _localCache = <String, Future<Uint8List>>{};
   final _replaced = <String, int>{}; // re-keys a thumbnail after its original was replaced
+
+  // "People": faces found on the phone (native cache), grouped into people. Off until tapped.
+  bool _peopleOnly = false;
+  bool _scanningFaces = false;
+  bool _faceRescan = false; // the shown photos changed mid-scan
+  double? _faceProgress; // 0..1 while scanning
+  var _faceCount = (done: 0, total: 0); // photos scanned / shown, for the progress line
+  final _faceSkipped = <String>{}; // no thumbnail on the phone (iCloud only); retried next launch
+  Set<String> _withFaces = {};
+  List<({Uint8List cover, Set<String> ids})> _people = [];
+  Set<String>? _person; // the picked person's photos; null = every photo with a face
+
+  /// Photos of the shown view (phone library or Drive folder).
+  List<String> get _faceIds => _previewingDrive
+      ? [...?_drive.current?.images.map((d) => d.id)]
+      : _localEntries.map((e) => e.id).toList();
+
+  bool _faceShown(String id) => !_peopleOnly || (_person ?? _withFaces).contains(id);
+
+  Future<void> _togglePeople() async {
+    setState(() {
+      _peopleOnly = !_peopleOnly;
+      _person = null;
+    });
+    if (_peopleOnly) await _scanFaces();
+  }
+
+  /// Scans one batch; returns the ids that were scanned (Drive: from Google's 1024 px thumbnails).
+  Future<List<String>> _scanFaceBatch(List<String> ids, {required bool drive}) async {
+    if (!drive) return await _galleryChannel.invokeListMethod<String>('scanFaces', {'ids': ids}) ?? [];
+    final byId = {for (final d in _drive.current?.images ?? <DriveImage>[]) d.id: d};
+    final got = <String, Uint8List>{};
+    await Future.wait([
+      for (final id in ids)
+        if (byId[id] case final img?)
+          _drive.client!
+              .preview(img, size: 1024)
+              .then((b) => got[id] = b)
+              .catchError((Object _) => Uint8List(0)),
+    ]);
+    return await _galleryChannel.invokeListMethod<String>('scanFaces', {'images': got}) ?? [];
+  }
+
+  Future<void> _refreshFaceGroups(List<String> ids) async {
+    final m = await _galleryChannel.invokeMapMethod<String, dynamic>('faceGroups', {'ids': ids}) ?? {};
+    final people = [
+      for (final p in (m['people'] as List? ?? []).cast<Map>())
+        (cover: p['cover'] as Uint8List, ids: {...(p['ids'] as List).cast<String>()}),
+    ];
+    if (!mounted) return;
+    setState(() {
+      _withFaces = {...(m['withFaces'] as List? ?? []).cast<String>()};
+      _people = people;
+      // Groups re-form as more photos are scanned: keep the person with the most photos in common.
+      final picked = _person;
+      if (picked != null) {
+        int overlap(Set<String> ids) => ids.intersection(picked).length;
+        final best = people.isEmpty
+            ? null
+            : people.reduce((a, b) => overlap(a.ids) >= overlap(b.ids) ? a : b);
+        _person = best != null && overlap(best.ids) > 0 ? best.ids : null; // gone: back to All
+      }
+    });
+  }
+
+  Future<void> _scanFaces() async {
+    if (_scanningFaces) {
+      _faceRescan = true;
+      return;
+    }
+    setState(() => _scanningFaces = true);
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('faces.yes'); // the first People version's cache (no face prints)
+      await prefs.remove('faces.no');
+      var round = 0;
+      while (mounted && _peopleOnly) {
+        final drive = _previewingDrive;
+        final ids = _faceIds;
+        final pending = (await _galleryChannel.invokeListMethod<String>('facesPending', {'ids': ids}) ?? [])
+            .where((id) => !_faceSkipped.contains(id))
+            .toList();
+        if (!mounted) return;
+        setState(() {
+          _faceCount = (done: ids.length - pending.length, total: ids.length);
+          _faceProgress = ids.isEmpty ? 1 : _faceCount.done / ids.length;
+        });
+        // Regrouping (and saving) covers every face so far: every few batches, and when done.
+        if (round++ % 3 == 0 || pending.isEmpty) await _refreshFaceGroups(ids);
+        if (pending.isEmpty) {
+          if (!_faceRescan) break;
+          _faceRescan = false;
+          continue;
+        }
+        final batch = pending.take(drive ? 12 : 24).toList();
+        final done = await _scanFaceBatch(batch, drive: drive);
+        _faceSkipped.addAll(batch.where((id) => !done.contains(id)));
+      }
+    } catch (e) {
+      if (mounted) showError(context, 'Face scan failed: $e');
+    } finally {
+      _faceRescan = false;
+      if (mounted) {
+        setState(() {
+          _scanningFaces = false;
+          _faceProgress = null;
+        });
+      }
+    }
+  }
+
+  /// Row of people under the toolbar: All, then each person (most photos first).
+  Widget _peopleStrip() {
+    final t = context.tokens;
+    final ids = _faceIds.toSet();
+    final picked = _people.indexWhere((p) => identical(_person, p.ids));
+    final progress = _faceProgress;
+    final small = TextStyle(fontSize: 12, color: t.mutedForeground);
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_scanningFaces && progress != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(14, 2, 14, 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Scanning faces · ${_faceCount.done} of ${_faceCount.total} · ${(progress * 100).floor()}%',
+                  style: small,
+                ),
+                const SizedBox(height: 5),
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(99),
+                  child: LinearProgressIndicator(value: progress, minHeight: 4, backgroundColor: t.muted),
+                ),
+              ],
+            ),
+          ),
+        SizedBox(
+          height: 84,
+          // Swipe sideways for more people; the right edge fades while more are off screen.
+          child: _FadeRightWhenScrollable(
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(10, 2, 28, 2),
+              children: [
+                _PersonAvatar(
+                  label: 'All',
+                  count: _withFaces.where(ids.contains).length,
+                  selected: _person == null,
+                  onTap: () => setState(() => _person = null),
+                ),
+                for (final (i, p) in _people.indexed)
+                  _PersonAvatar(
+                    label: 'Person ${i + 1}',
+                    count: p.ids.length,
+                    cover: p.cover,
+                    selected: i == picked,
+                    onTap: () => setState(() => _person = i == picked ? null : p.ids),
+                  ),
+                if (_people.isEmpty)
+                  Center(
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8, bottom: 18),
+                      child: Text(
+                        _scanningFaces ? 'People show up here as they are found…' : 'No faces found yet.',
+                        style: small,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 
   void _forgetLocal(String id) {
     _localCache.removeWhere((k, _) => k.startsWith('$id:'));
@@ -308,6 +528,15 @@ class _PhotosScreenState extends State<PhotosScreen> {
   void initState() {
     super.initState();
     PhotosScreen.scrollToTop.addListener(_toTop);
+    _drive.addListener(_onDrive);
+  }
+
+  void _onDrive() {
+    if (!mounted) return;
+    final ids = {...?_drive.current?.images.map((d) => d.id)};
+    _selectedDriveIds.removeWhere((id) => !ids.contains(id)); // another folder: drop stale picks
+    setState(() {});
+    if (_peopleOnly && _previewingDrive) _scanFaces(); // a newly opened folder
   }
 
   void _toTop() {
@@ -325,6 +554,9 @@ class _PhotosScreenState extends State<PhotosScreen> {
   @override
   void dispose() {
     PhotosScreen.scrollToTop.removeListener(_toTop);
+    _drive
+      ..removeListener(_onDrive)
+      ..dispose();
     _autoScroll?.cancel();
     _dateTimer?.cancel();
     _gridScroll.dispose();
@@ -623,6 +855,59 @@ class _PhotosScreenState extends State<PhotosScreen> {
     }
   }
 
+  /// Downloads the selected Drive photos and saves them to Photos, or with [share] shares them.
+  /// Drive is read-only here: edits and saves always go to the phone, never back to Drive.
+  Future<void> _saveSelectedDrive({bool share = false}) async {
+    final state = AppScope.read(context);
+    final client = _drive.client;
+    final targets = [...?_drive.current?.images.where((d) => _selectedDriveIds.contains(d.id))];
+    if (targets.isEmpty || client == null) return;
+    setState(() => _batchStatus = '0 / ${targets.length}');
+    var saved = 0;
+    final files = <(String, Uint8List)>[];
+    try {
+      if (!share && !await Gal.hasPermission()) await Gal.requestPermission();
+      for (var i = 0; i < targets.length; i++) {
+        if (mounted) {
+          setState(() {
+            _batchStatus = '${i + 1} / ${targets.length}';
+            _batchProgress = i / targets.length;
+          });
+        }
+        final raw = await client.download(targets[i].id);
+        final out = await _maybeCompress(raw, _quality, state);
+        final name = targets[i].name.replaceAll(RegExp(r'\.[^.]+$'), '');
+        if (share) {
+          files.add(('$name.jpg', out));
+          continue;
+        }
+        await Gal.putImageBytes(out, name: name);
+        saved++;
+      }
+      if (share) {
+        if (mounted) await sharePhotoFiles(context, files);
+      } else if (mounted) {
+        setState(() {
+          _selectMode = false;
+          _selectedDriveIds.clear();
+        });
+        showInfo(
+          context,
+          'Saved $saved ${_quality == DownloadQuality.compressed ? 'compressed ' : ''}photo${saved == 1 ? '' : 's'} to Photos.',
+        );
+      }
+    } catch (e) {
+      if (mounted) showError(context, 'Save failed: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _batchStatus = null;
+          _batchProgress = null;
+        });
+      }
+    }
+  }
+
   Widget _toolbar({
     required BuildContext context,
     required int totalCount,
@@ -637,17 +922,29 @@ class _PhotosScreenState extends State<PhotosScreen> {
       padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
       child: Row(
         children: [
-          if (leading != null) ...[
-            leading,
+          // Select mode keeps the row short: "3 selected", All/Clear and Done only.
+          if (_selectMode)
+            ListenableBuilder(
+              listenable: _selTick,
+              builder: (context, _) => Text(
+                '${selectedCount()} selected',
+                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+              ),
+            )
+          else if (leading != null) ...[
+            // Gets the free space and ellipsizes a long name instead of overflowing (an overflowed
+            // chip drew its × outside the hit area, so it couldn't be tapped).
+            Expanded(
+              child: Align(alignment: Alignment.centerLeft, child: leading),
+            ),
             const SizedBox(width: 8),
-          ] else ...[
+          ] else
             Text(
               '$totalCount photo${totalCount == 1 ? '' : 's'}',
               style: TextStyle(fontSize: 13, color: t.mutedForeground, fontWeight: FontWeight.w500),
             ),
-          ],
-          const Spacer(),
-          if (sort != null) ...[sort, const SizedBox(width: 8)],
+          if (_selectMode || leading == null) const Spacer(),
+          if (sort != null && !_selectMode) ...[sort, const SizedBox(width: 8)],
           if (_selectMode)
             ListenableBuilder(
               listenable: _selTick,
@@ -665,6 +962,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     if (!_selectMode) {
                       _selectedHandles.clear();
                       _selectedLocalIds.clear();
+                      _selectedDriveIds.clear();
                     }
                   }),
             style: FilledButton.styleFrom(
@@ -990,16 +1288,30 @@ class _PhotosScreenState extends State<PhotosScreen> {
   Widget build(BuildContext context) {
     final state = AppScope.of(context);
     if (!state.wifiConnected) {
+      if (_previewingDrive) return _buildDrivePreview(context);
       if (_previewingLocal) {
         return _buildLocalPreview(context);
       }
       return _Empty(
         icon: Icons.wifi_off_rounded,
         text: 'No photo session. On Connect, connect Bluetooth and tap “Turn on camera Wi-Fi”.',
-        action: FilledButton.tonalIcon(
-          onPressed: _loadingLocal ? null : _loadLocalGallery,
-          icon: const Icon(Icons.photo_library_outlined, size: 18),
-          label: const Text('Preview Phone Gallery'),
+        action: Column(
+          children: [
+            FilledButton.tonalIcon(
+              onPressed: _loadingLocal ? null : _loadLocalGallery,
+              icon: const Icon(Icons.photo_library_outlined, size: 18),
+              label: const Text('Preview Phone Gallery'),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: () {
+                setState(() => _previewingDrive = true);
+                _drive.start();
+              },
+              icon: const Icon(Icons.add_to_drive_rounded, size: 18),
+              label: const Text('Preview Google Drive'),
+            ),
+          ],
         ),
       );
     }
@@ -1108,11 +1420,216 @@ class _PhotosScreenState extends State<PhotosScreen> {
     );
   }
 
+  /// A public Google Drive folder in the same grid as the phone library: sort, day groups, select,
+  /// batch save/share, viewer and editor. Read-only: saving goes to the phone's Photos.
+  Widget _buildDrivePreview(BuildContext context) {
+    final t = context.tokens;
+    final state = AppScope.of(context);
+    final sort = state.librarySort;
+    final folder = _drive.current;
+    final all = folder?.images ?? const <DriveImage>[];
+    final images = _sortDrive(all.where((d) => _faceShown(d.id)).toList(), sort);
+    final byId = {for (final d in images) d.id: d};
+    final flatIds = images.map((d) => d.id).toList();
+    final groups = _groupDrive(images, sort);
+    final sortMenu = SortPill<LibrarySort>(
+      current: sort,
+      sections: const {
+        'Date taken': [
+          SortOption(
+            LibrarySort.newest,
+            label: 'Newest first',
+            short: 'Newest',
+            hint: 'Latest shots on top',
+            icon: Icons.arrow_downward_rounded,
+          ),
+          SortOption(
+            LibrarySort.oldest,
+            label: 'Oldest first',
+            short: 'Oldest',
+            hint: 'Start from the very first shot',
+            icon: Icons.arrow_upward_rounded,
+          ),
+        ],
+        'Date uploaded': [
+          SortOption(
+            LibrarySort.recentlyAdded,
+            label: 'Recently uploaded',
+            short: 'Uploaded',
+            hint: 'Newest uploads to Drive on top',
+            icon: Icons.bolt_rounded,
+          ),
+          SortOption(
+            LibrarySort.oldestAdded,
+            label: 'Oldest uploaded',
+            short: 'First uploaded',
+            hint: 'What was uploaded first, on top',
+            icon: Icons.history_rounded,
+          ),
+        ],
+      },
+      onPick: (v) {
+        state.setSort(library: v);
+        _toTop();
+      },
+    );
+
+    Widget message(IconData icon, String text) => _Empty(icon: icon, text: text);
+
+    return Stack(
+      children: [
+        Column(
+          children: [
+            _toolbar(
+              context: context,
+              totalCount: flatIds.length,
+              sort: all.isEmpty
+                  ? null
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _PeopleButton(on: _peopleOnly, progress: _faceProgress, onTap: _togglePeople),
+                        const SizedBox(width: 6),
+                        sortMenu,
+                      ],
+                    ),
+              selectedCount: () => _selectedDriveIds.length,
+              onToggleSelectAll: () {
+                if (_selectedDriveIds.length == flatIds.length) {
+                  _selectedDriveIds.clear();
+                } else {
+                  _selectedDriveIds.addAll(flatIds);
+                }
+                _selTick.value++;
+              },
+              leading: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: t.muted,
+                  borderRadius: BorderRadius.circular(999),
+                  border: Border.all(color: t.border),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(Icons.add_to_drive_rounded, size: 14, color: t.mutedForeground),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        folder?.name ?? 'Drive',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    GestureDetector(
+                      onTap: () => setState(() {
+                        _previewingDrive = false;
+                        _selectMode = false;
+                        _selectedDriveIds.clear();
+                        _peopleOnly = false; // People re-scans per view
+                        _person = null;
+                      }),
+                      child: Icon(Icons.close_rounded, size: 15, color: t.mutedForeground),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            if (!_selectMode)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                child: DriveLinkBar(browser: _drive),
+              ),
+            DriveFolderStrip(browser: _drive),
+            if (_peopleOnly && all.isNotEmpty) _peopleStrip(),
+            SizedBox(
+              height: 2,
+              child: _drive.loading ? LinearProgressIndicator(minHeight: 2, backgroundColor: t.muted) : null,
+            ),
+            Expanded(
+              child: _drive.noKey
+                  ? message(
+                      Icons.key_off_rounded,
+                      'This build has no Google Drive API key. Add assets/secrets/drive_api_key.txt and rebuild.',
+                    )
+                  : _drive.error != null
+                  ? message(Icons.error_outline_rounded, _drive.error!)
+                  : folder == null
+                  ? message(
+                      Icons.add_to_drive_rounded,
+                      _drive.loading
+                          ? 'Opening…'
+                          : 'Paste the link of a folder shared as “Anyone with the link”.',
+                    )
+                  : flatIds.isEmpty && _peopleOnly && all.isNotEmpty
+                  ? message(
+                      Icons.face_outlined,
+                      _scanningFaces ? 'Looking for faces…' : 'No faces in this folder.',
+                    )
+                  : flatIds.isEmpty
+                  ? message(
+                      Icons.photo_outlined,
+                      folder.folders.isEmpty ? 'No photos here.' : 'Open a folder above to see its photos.',
+                    )
+                  : _buildGroupedGrid<String>(
+                      context: context,
+                      flatItems: flatIds,
+                      groups: groups,
+                      selectedSet: _selectedDriveIds,
+                      onRefresh: _drive.refresh,
+                      tileBuilder: (id) {
+                        final url = byId[id]?.thumbUrl(400);
+                        return ColoredBox(
+                          color: t.muted,
+                          child: url == null
+                              ? Icon(Icons.image_outlined, color: t.mutedForeground)
+                              : Image.network(
+                                  url,
+                                  fit: BoxFit.cover,
+                                  cacheWidth: 400,
+                                  gaplessPlayback: true,
+                                  errorBuilder: (_, _, _) =>
+                                      Icon(Icons.broken_image_outlined, color: t.mutedForeground),
+                                ),
+                        );
+                      },
+                      onOpenViewer: (flatIdx) => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) =>
+                              _DriveViewerScreen(client: _drive.client!, images: images, initial: flatIdx),
+                        ),
+                      ),
+                    ),
+            ),
+          ],
+        ),
+        if (_selectMode)
+          Align(
+            alignment: Alignment.bottomCenter,
+            child: ListenableBuilder(
+              listenable: _selTick,
+              builder: (context, _) => _selectionBar(
+                context: context,
+                count: _selectedDriveIds.length,
+                onSave: _saveSelectedDrive,
+                onShare: () => _saveSelectedDrive(share: true),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget _buildLocalPreview(BuildContext context) {
     final t = context.tokens;
     final state = AppScope.of(context);
     final sort = state.librarySort;
-    final entries = _sortLocal(_localEntries, sort);
+    final entries = _sortLocal(
+      _peopleOnly ? _localEntries.where((e) => _faceShown(e.id)).toList() : _localEntries,
+      sort,
+    );
     final flatIds = entries.map((e) => e.id).toList();
     final groups = _groupLocal(entries, sort);
     final sortMenu = SortPill<LibrarySort>(
@@ -1164,7 +1681,14 @@ class _PhotosScreenState extends State<PhotosScreen> {
             _toolbar(
               context: context,
               totalCount: flatIds.length,
-              sort: sortMenu,
+              sort: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _PeopleButton(on: _peopleOnly, progress: _faceProgress, onTap: _togglePeople),
+                  const SizedBox(width: 6),
+                  sortMenu,
+                ],
+              ),
               selectedCount: () => _selectedLocalIds.length,
               onToggleSelectAll: () {
                 if (_selectedLocalIds.length == flatIds.length) {
@@ -1193,6 +1717,8 @@ class _PhotosScreenState extends State<PhotosScreen> {
                         _previewingLocal = false;
                         _selectMode = false;
                         _selectedLocalIds.clear();
+                        _peopleOnly = false; // People re-scans per view
+                        _person = null;
                       }),
                       child: Icon(Icons.close_rounded, size: 15, color: t.mutedForeground),
                     ),
@@ -1200,15 +1726,20 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 ),
               ),
             ),
+            if (_peopleOnly) _peopleStrip(),
             Expanded(
               child: _loadingLocal && flatIds.isEmpty
                   ? const Center(child: CircularProgressIndicator())
                   : flatIds.isEmpty
                   ? RefreshIndicator.adaptive(
                       onRefresh: _loadLocalGallery,
-                      child: const _Empty(
-                        icon: Icons.photo_outlined,
-                        text: 'No photos found in your phone library.',
+                      child: _Empty(
+                        icon: _peopleOnly ? Icons.face_outlined : Icons.photo_outlined,
+                        text: !_peopleOnly
+                            ? 'No photos found in your phone library.'
+                            : _scanningFaces
+                            ? 'Looking for faces…'
+                            : 'No photos with faces found.',
                       ),
                     )
                   : _buildGroupedGrid<String>(
@@ -1765,30 +2296,439 @@ class _LocalViewerScreenState extends State<_LocalViewerScreen> {
               ),
             ),
           ),
-          SafeArea(
-            top: false,
-            child: FutureBuilder<Map<String, dynamic>>(
-              future: _meta(id),
-              builder: (_, snap) {
-                final m = snap.data;
-                if (m == null) return const SizedBox(height: 36);
-                final exif = _toExif(m);
-                final sz = m['size'] as int?;
-                final text = [
-                  if (exif.exposureSummary.isNotEmpty) exif.exposureSummary,
-                  if (sz != null) formatBytes(sz),
-                ].join(' · ');
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  child: Text(
-                    text.isEmpty ? 'Tap i for details' : text,
-                    style: const TextStyle(fontFamily: 'Geist Mono', fontSize: 12, color: Colors.white70),
+          FutureBuilder<Map<String, dynamic>>(
+            future: _meta(id),
+            builder: (_, snap) {
+              final m = snap.data;
+              if (m == null) return const SizedBox(height: 36);
+              final exif = _toExif(m);
+              final sz = m['size'] as int?;
+              final text = [
+                if (exif.exposureSummary.isNotEmpty) exif.exposureSummary,
+                if (sz != null) formatBytes(sz),
+              ].join(' · ');
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                child: Text(
+                  text.isEmpty ? 'Tap i for details' : text,
+                  style: const TextStyle(fontFamily: 'Geist Mono', fontSize: 12, color: Colors.white70),
+                ),
+              );
+            },
+          ),
+          _ThumbStrip(
+            count: widget.ids.length,
+            index: _index,
+            onTap: _pages.jumpToPage,
+            thumb: (i) => FutureBuilder<Uint8List>(
+              future: widget.loader(widget.ids[i]), // the grid's cached thumbnail
+              builder: (_, snap) => snap.hasData
+                  ? Image.memory(snap.data!, fit: BoxFit.cover, gaplessPlayback: true)
+                  : const ColoredBox(color: Colors.white10),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Drive photos, same viewer as the library's: swipe up to edit, down to close, EXIF, share, save.
+/// Saving only downloads to the phone; nothing is written back to Drive.
+class _DriveViewerScreen extends StatefulWidget {
+  const _DriveViewerScreen({required this.client, required this.images, required this.initial});
+  final DriveClient client;
+  final List<DriveImage> images;
+  final int initial;
+
+  @override
+  State<_DriveViewerScreen> createState() => _DriveViewerScreenState();
+}
+
+class _DriveViewerScreenState extends State<_DriveViewerScreen> {
+  late final _pages = PageController(initialPage: widget.initial);
+  late int _index = widget.initial;
+  final _previews = <String, Future<Uint8List>>{};
+  bool _saving = false;
+
+  Future<Uint8List> _preview(DriveImage img) =>
+      _previews.putIfAbsent(img.id, () => widget.client.preview(img));
+
+  Future<void> _busy(String what, Future<void> Function() work) async {
+    setState(() => _saving = true);
+    try {
+      await work();
+    } catch (e) {
+      if (mounted) showError(context, '$what failed: $e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _save(DriveImage img) async {
+    final q = await _pickDownloadQuality(context);
+    if (q == null || !mounted) return;
+    final state = AppScope.read(context);
+    await _busy('Save', () async {
+      if (!await Gal.hasPermission()) await Gal.requestPermission();
+      final out = await _maybeCompress(await widget.client.download(img.id), q, state);
+      await Gal.putImageBytes(out, name: 'FujiConnect_${DateTime.now().millisecondsSinceEpoch}');
+      if (mounted) {
+        showInfo(
+          context,
+          'Saved ${q == DownloadQuality.compressed ? 'compressed ' : ''}copy (${formatBytes(out.length)}).',
+        );
+      }
+    });
+  }
+
+  Future<void> _share(DriveImage img) => _busy('Share', () async {
+    final raw = await widget.client.download(img.id);
+    if (mounted) await sharePhotoFiles(context, [(_jpegName(img.name, 'FujiConnect'), raw)]);
+  });
+
+  Future<void> _openEditor(DriveImage img) async {
+    final nav = Navigator.of(context);
+    final preview = await _preview(img);
+    if (!mounted) return;
+    await nav.push<bool>(
+      _editorRoute(
+        EditPhotoScreen(
+          previewBytes: preview,
+          loadFullBytes: () => widget.client.download(img.id),
+          fileName: _jpegName(img.name, 'FujiConnect'),
+          heroTag: 'photo-drive-${img.id}',
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _pages.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final img = widget.images[_index];
+    final summary = [
+      if (img.exif.exposureSummary.isNotEmpty) img.exif.exposureSummary,
+      if (img.size != null) formatBytes(img.size!),
+    ].join(' · ');
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(img.name, style: const TextStyle(color: Colors.white, fontSize: 15)),
+            Text(
+              '${_index + 1} / ${widget.images.length}',
+              style: const TextStyle(color: Colors.white60, fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'EXIF info',
+            onPressed: () => _showExifSheet(context, title: img.name, exif: img.exif, sizeBytes: img.size),
+            icon: const Icon(Icons.info_outline_rounded),
+          ),
+          IconButton(
+            tooltip: 'Edit & presets',
+            onPressed: () => _openEditor(img),
+            icon: const Icon(Icons.tune_rounded),
+          ),
+          if (_saving)
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: SizedBox.square(
+                dimension: 20,
+                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
+              ),
+            )
+          else ...[
+            IconButton(tooltip: 'Share', onPressed: () => _share(img), icon: Icon(Icons.adaptive.share)),
+            IconButton(
+              tooltip: 'Save to Photos',
+              onPressed: () => _save(img),
+              icon: const Icon(Icons.download_rounded),
+            ),
+          ],
+        ],
+      ),
+      body: Column(
+        children: [
+          Expanded(
+            child: PageView.builder(
+              controller: _pages,
+              itemCount: widget.images.length,
+              onPageChanged: (i) => setState(() => _index = i),
+              itemBuilder: (_, i) {
+                final im = widget.images[i];
+                return _ZoomStage(
+                  key: ValueKey(im.id),
+                  onSwipeUp: () => _openEditor(im),
+                  child: FutureBuilder<Uint8List>(
+                    future: _preview(im),
+                    builder: (_, snap) {
+                      if (snap.hasError) {
+                        return const Icon(Icons.broken_image_outlined, color: Colors.white54, size: 40);
+                      }
+                      if (!snap.hasData) return const CircularProgressIndicator(color: Colors.white54);
+                      return Hero(
+                        tag: 'photo-drive-${im.id}',
+                        child: Image.memory(snap.data!, fit: BoxFit.contain),
+                      );
+                    },
                   ),
                 );
               },
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Text(
+              summary.isEmpty ? 'Tap i for details' : summary,
+              style: const TextStyle(fontFamily: 'Geist Mono', fontSize: 12, color: Colors.white70),
+            ),
+          ),
+          _ThumbStrip(
+            count: widget.images.length,
+            index: _index,
+            onTap: _pages.jumpToPage,
+            thumb: (i) {
+              final url = widget.images[i].thumbUrl(200);
+              return url == null
+                  ? const ColoredBox(color: Colors.white10)
+                  : Image.network(url, fit: BoxFit.cover, cacheWidth: 200, gaplessPlayback: true);
+            },
+          ),
         ],
+      ),
+    );
+  }
+}
+
+/// Filmstrip under a full-screen viewer: the current photo is outlined and kept centred.
+class _ThumbStrip extends StatefulWidget {
+  const _ThumbStrip({required this.count, required this.index, required this.onTap, required this.thumb});
+  final int count;
+  final int index;
+  final ValueChanged<int> onTap;
+  final Widget Function(int i) thumb;
+
+  @override
+  State<_ThumbStrip> createState() => _ThumbStripState();
+}
+
+class _ThumbStripState extends State<_ThumbStrip> {
+  static const _item = 56.0;
+  late final _scroll = ScrollController(initialScrollOffset: _offset(widget.index));
+
+  double _offset(int i) => (i * _item - 150).clamp(0, double.infinity);
+
+  @override
+  void didUpdateWidget(_ThumbStrip old) {
+    super.didUpdateWidget(old);
+    if (old.index != widget.index && _scroll.hasClients) {
+      _scroll.animateTo(
+        _offset(widget.index).clamp(0, _scroll.position.maxScrollExtent),
+        duration: const Duration(milliseconds: 200),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = Theme.of(context).colorScheme.primary;
+    return SafeArea(
+      top: false,
+      child: SizedBox(
+        height: 64,
+        child: ListView.builder(
+          controller: _scroll,
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          itemExtent: _item,
+          itemCount: widget.count,
+          itemBuilder: (_, i) => GestureDetector(
+            onTap: () => widget.onTap(i),
+            child: Container(
+              margin: const EdgeInsets.symmetric(horizontal: 3),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: i == widget.index ? accent : Colors.transparent, width: 2),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: Opacity(opacity: i == widget.index ? 1 : 0.6, child: widget.thumb(i)),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Round face button in the toolbar: People on/off, with the scan's progress as a ring.
+/// Fades the right edge of a horizontal list while it can still scroll right (a "there's more" hint).
+class _FadeRightWhenScrollable extends StatefulWidget {
+  const _FadeRightWhenScrollable({required this.child});
+  final Widget child;
+
+  @override
+  State<_FadeRightWhenScrollable> createState() => _FadeRightWhenScrollableState();
+}
+
+class _FadeRightWhenScrollableState extends State<_FadeRightWhenScrollable> {
+  bool _more = false;
+
+  bool _onMetrics(ScrollMetrics m) {
+    final more = m.extentAfter > 1;
+    if (more != _more) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) setState(() => _more = more);
+      });
+    }
+    return false;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    // Always the same tree (only the gradient changes), so the list keeps its scroll position.
+    return ShaderMask(
+      blendMode: BlendMode.dstIn,
+      shaderCallback: (r) => LinearGradient(
+        colors: [Colors.black, Colors.black, _more ? Colors.transparent : Colors.black],
+        stops: const [0, 0.82, 1],
+      ).createShader(r),
+      child: NotificationListener<ScrollMetricsNotification>(
+        onNotification: (n) => _onMetrics(n.metrics),
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (n) => _onMetrics(n.metrics),
+          child: widget.child,
+        ),
+      ),
+    );
+  }
+}
+
+class _PeopleButton extends StatelessWidget {
+  const _PeopleButton({required this.on, required this.progress, required this.onTap});
+  final bool on;
+  final double? progress; // 0..1 while scanning
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    final scheme = Theme.of(context).colorScheme;
+    return Semantics(
+      button: true,
+      toggled: on,
+      label: 'People',
+      child: GestureDetector(
+        onTap: onTap,
+        child: SizedBox.square(
+          dimension: 32,
+          child: Stack(
+            alignment: Alignment.center,
+            children: [
+              Container(
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: on ? scheme.primary : t.muted,
+                  border: Border.all(color: on ? scheme.primary : t.border),
+                ),
+                child: Center(
+                  child: Icon(Icons.face_rounded, size: 17, color: on ? scheme.onPrimary : t.mutedForeground),
+                ),
+              ),
+              if (progress != null)
+                Positioned.fill(
+                  child: CircularProgressIndicator(
+                    value: progress,
+                    strokeWidth: 2,
+                    color: on ? scheme.onPrimary : scheme.primary,
+                    backgroundColor: Colors.transparent,
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// One round avatar in the people row.
+class _PersonAvatar extends StatelessWidget {
+  const _PersonAvatar({
+    required this.label,
+    required this.count,
+    required this.selected,
+    required this.onTap,
+    this.cover,
+  });
+  final String label;
+  final int count;
+  final bool selected;
+  final VoidCallback onTap;
+  final Uint8List? cover; // null: the "All" bubble
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    final scheme = Theme.of(context).colorScheme;
+    return GestureDetector(
+      onTap: onTap,
+      child: SizedBox(
+        width: 64,
+        child: Column(
+          children: [
+            Container(
+              width: 50,
+              height: 50,
+              padding: const EdgeInsets.all(2),
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                border: Border.all(color: selected ? scheme.primary : Colors.transparent, width: 2),
+              ),
+              child: ClipOval(
+                child: cover == null
+                    ? ColoredBox(
+                        color: t.muted,
+                        child: Icon(Icons.groups_rounded, size: 22, color: t.mutedForeground),
+                      )
+                    : Image.memory(cover!, fit: BoxFit.cover, gaplessPlayback: true),
+              ),
+            ),
+            const SizedBox(height: 3),
+            Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                color: selected ? scheme.primary : null,
+              ),
+            ),
+            Text('$count', style: TextStyle(fontSize: 10.5, color: t.mutedForeground)),
+          ],
+        ),
       ),
     );
   }
@@ -1962,14 +2902,10 @@ class ViewerScreen extends StatefulWidget {
 
 class _ViewerScreenState extends State<ViewerScreen> {
   late final _pages = PageController(initialPage: widget.initial);
-  late final _strip = ScrollController(initialScrollOffset: _stripOffset(widget.initial));
   late int _index = widget.initial;
   final _previews = <int, Future<Uint8List>>{};
   final _exifs = <int, Future<PhotoExif>>{};
   double? _saving;
-
-  static const _stripItem = 56.0;
-  double _stripOffset(int i) => (i * _stripItem - 150).clamp(0, double.infinity);
 
   Future<Uint8List> _preview(int handle) {
     final state = AppScope.read(context);
@@ -1998,16 +2934,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
     return _exifs.putIfAbsent(handle, () => state.wifi.getExif(handle).catchError((_) => const PhotoExif()));
   }
 
-  void _go(int i) {
-    setState(() => _index = i);
-    if (_strip.hasClients) {
-      _strip.animateTo(
-        _stripOffset(i).clamp(0, _strip.position.maxScrollExtent),
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOut,
-      );
-    }
-  }
+  void _go(int i) => setState(() => _index = i);
 
   Future<void> _save(FujiWifiPhoto info) async {
     final q = await _pickDownloadQuality(context);
@@ -2076,7 +3003,6 @@ class _ViewerScreenState extends State<ViewerScreen> {
   @override
   void dispose() {
     _pages.dispose();
-    _strip.dispose();
     super.dispose();
   }
 
@@ -2243,38 +3169,11 @@ class _ViewerScreenState extends State<ViewerScreen> {
               );
             },
           ),
-          SafeArea(
-            top: false,
-            child: SizedBox(
-              height: 64,
-              child: ListView.builder(
-                controller: _strip,
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                itemExtent: _stripItem,
-                itemCount: widget.handles.length,
-                itemBuilder: (context, i) => GestureDetector(
-                  onTap: () => _pages.jumpToPage(i),
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(horizontal: 3),
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(
-                        color: i == _index ? Theme.of(context).colorScheme.primary : Colors.transparent,
-                        width: 2,
-                      ),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(4),
-                      child: Opacity(
-                        opacity: i == _index ? 1 : 0.6,
-                        child: ThumbImage(handle: widget.handles[i], key: ValueKey(widget.handles[i])),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+          _ThumbStrip(
+            count: widget.handles.length,
+            index: _index,
+            onTap: _pages.jumpToPage,
+            thumb: (i) => ThumbImage(handle: widget.handles[i], key: ValueKey(widget.handles[i])),
           ),
         ],
       ),

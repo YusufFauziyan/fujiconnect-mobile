@@ -25,19 +25,33 @@ on your phone.
 - **Bluetooth:** pairs with the camera, releases the shutter, and asks the camera to turn on its
   Wi-Fi.
 - **Wi-Fi photo transfer:** browse the camera's card (upright thumbnails, fast camera-resized
-  previews, a filmstrip) and save originals or compressed copies to Photos.
+  previews) and save originals or compressed copies to Photos.
+- **Photo viewer** (camera, phone library and Google Drive alike): swipe between photos, a
+  thumbnail strip along the bottom, photo details (camera, lens, exposure, size), share and save.
+  Swipe up to open the editor, swipe down to close.
+- **Google Drive preview:** paste the link of a public Google Drive folder to browse its photos and
+  subfolders, with the same sorting, day groups and multi-select as the phone library. Photos are
+  saved to the phone only; nothing is ever written to Drive. No Google sign-in needed.
+- **People:** tap the face button in the phone library or a Drive folder to find the faces on the
+  phone and group the photos by person.
 - **Remote shooting:** live view, shutter, shutter speed, aperture, exposure compensation and ISO.
 - **Photo editor (iOS):**
-  - **Filters:** Ricoh, Aceng Flash, Film Flash, G7x, Flash Glow, Vivid, Portrait, Warm Film, Cool
-    Crisp and Noir, with a strength slider. The portrait filters find the person and their skin on
-    the device and edit each region on its own (for example, Aceng Flash lights the subject like an
-    on-camera flash, darkens the background a little and softens the skin).
-  - **Adjust:** light, contrast, colour, highlights, shadows, curve and more.
-  - **Crop:** free or fixed ratios.
+  - **Filters:** Ricoh, Aceng Flash, Dreamy, Film Flash, G7x, Flash Glow, Vivid, Portrait, Warm
+    Film, Cool Crisp and Noir, with a strength slider. The portrait filters find the person and
+    their skin on the device and edit each region on its own (for example, Aceng Flash lights the
+    subject like an on-camera flash, darkens the background a little and softens the skin). Dreamy
+    gives a soft pastel look: milky fade, peach-pink light, lavender skies and a gentle glow.
+  - **Adjust:** light, contrast, colour, highlights, shadows, curve and more. Each slider stops at 0
+    with a light tap, and changes stay on top of the chosen filter. The photo shows the real result
+    while you drag.
+  - **Crop:** free or fixed ratios. Drag a corner or the frame with one finger, or pinch with two
+    fingers to resize and move it.
   - **Erase:** brush over an object and the on-device MI-GAN model fills the area in. Pinch with
-    two fingers to zoom in on small objects.
-  - Undo and redo, and a choice to save as a copy, a compressed copy, or over the original.
-- **Light and dark mode**, built-in documentation, and diagnostic logs.
+    two fingers to zoom in on small objects. Works on the cropped view.
+  - Undo and redo. **Save** offers share, save as a copy, save as a compressed copy, or replace the
+    original.
+- **Light and dark mode**, built-in documentation, diagnostic logs, and a link to this repository
+  (the GitHub logo in **More**).
 
 ## Install
 
@@ -96,23 +110,48 @@ your usual Wi-Fi.
 
 1. Open **Photos**. It shows the camera's card while the camera is connected; the **Phone** chip
    shows the phone's own library instead.
-2. Tap a photo to view it. Tap **Select** to pick several.
-3. Save originals or compressed copies to Photos. Set the default compression in **More →
+2. Tap a photo to view it. Swipe left and right, or tap a thumbnail in the strip at the bottom.
+   Tap **ⓘ** for the photo's details. Swipe up to edit it, swipe down to close.
+3. Tap **Select** to pick several, then save or share them.
+4. Save originals or compressed copies to Photos. Set the default compression in **More →
    Settings**.
 
-### 4. Edit a photo
+### 4. Preview a Google Drive folder
 
-1. Open a photo and tap the edit button (the sliders icon, **Edit & presets**).
+1. In Google Drive, share the folder as **Anyone with the link** and copy the link.
+2. In **Photos**, tap **Preview Google Drive**, paste the link and tap the go button.
+3. Open subfolders from the chips under the address bar; the breadcrumb leads back up.
+4. Sort, select and view photos as in the phone library. Save, share or edit them; saving always
+   goes to the phone. The app remembers the last link. Tap **×** on the folder chip to close Drive.
+
+Only public folders work. Private folders need Google sign-in, which the app does not have yet.
+
+### 5. Find people
+
+1. In the phone library or a Drive folder, tap the round face button next to the sort button.
+2. The first time, the app scans the photos for faces; a bar shows the progress. People appear in
+   a row of round photos as they are found (swipe it sideways when there are many).
+3. Tap a person to show only their photos, or **All** for every photo with a face.
+
+Everything runs on the phone: Apple's Vision finds the faces and the bundled SFace model tells them
+apart. Results are remembered, so later visits only scan new photos. Side-on, covered or very blurry
+faces count under **All** but can't be matched to a person, and people who look very alike may
+share a group.
+
+### 6. Edit a photo
+
+1. Open a photo and tap the edit button (the sliders icon), or swipe up on the photo.
 2. Use the four tabs:
    - **Filters:** pick a look and set its strength.
-   - **Adjust:** fine-tune the tones.
-   - **Crop:** set the frame.
+   - **Adjust:** fine-tune the tones, also on top of a filter. Sliders stop at 0.
+   - **Crop:** set the frame. Pinch with two fingers to resize it.
    - **Erase:** paint over an object to remove it. Pinch with two fingers to zoom in, and tap **1×**
      to zoom back out. Paint over the object's shadow too.
 3. Long-press the photo to compare it with the original.
-4. Tap **Save**.
+4. Tap **Save** to share the edited photo, save it as a copy or a compressed copy, or replace the
+   original.
 
-### 5. Shoot remotely
+### 7. Shoot remotely
 
 1. With the Wi-Fi session open, go to **Remote**.
 2. Use live view to frame the shot, then set shutter speed, aperture, exposure compensation or ISO,
@@ -121,7 +160,8 @@ your usual Wi-Fi.
 ### More
 
 The **⋯** button opens appearance (light or dark), settings, the built-in documentation, and
-diagnostic logs. Attach the logs when you report a camera problem.
+diagnostic logs. Attach the logs when you report a camera problem. The GitHub logo in its corner
+opens this repository.
 
 ## Development
 
@@ -136,6 +176,12 @@ flutter build ipa --release --export-method development   # iOS .ipa for the Rel
 ```
 
 Before you build, check these:
+
+- **Google Drive API key:** the key is not in the repository. Put it in
+  `assets/secrets/drive_api_key.txt` (one line, git-ignored). Create it in Google Cloud: enable the
+  Google Drive API, create an API key, and restrict it to the Drive API and the iOS bundle
+  `dev.fujiconnect.fujiconnect`. Without the file, the app builds but the Google Drive screen says
+  the key is missing.
 
 - **Android:** builds need JDK 17 or 21. Gradle 8.14 does not run on newer JDKs. On this Mac the
   JDK is set with `flutter config --jdk-dir=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home`.
@@ -154,13 +200,24 @@ dart format -l 110 lib test && flutter analyze && flutter test && flutter build 
 ### Layout
 
 ```
-lib/protocol/ptpip.dart     Wi-Fi client (PTP/IP with USB-style framing), port of web/bridge/fuji-ptpip.ts
-lib/protocol/ble_fuji.dart  Bluetooth pairing, shutter and Wi-Fi start, port of web/.../fujifilm-ble.ts
-lib/app_state.dart          shared state: Bluetooth link, Wi-Fi session, thumbnails, log
-lib/screens/                Connect, Photos (grid, viewer, filmstrip), Remote
-lib/theme.dart              colour tokens from web/src/routes/layout.css
-test/ptpip_test.dart        packets, decoding and a full session against a local mock camera
+lib/protocol/ptpip.dart         Wi-Fi client (PTP/IP with USB-style framing), port of web/bridge/fuji-ptpip.ts
+lib/protocol/ble_fuji.dart      Bluetooth pairing, shutter and Wi-Fi start, port of web/.../fujifilm-ble.ts
+lib/protocol/gdrive.dart        public Google Drive folders (API key), photo EXIF from Drive
+lib/protocol/photo_editor.dart  adjustments, filter presets and their native render arguments
+lib/app_state.dart              shared state: Bluetooth link, Wi-Fi session, thumbnails, log
+lib/screens/photos_screen.dart  Photos: camera / phone / Drive grids, viewers, People, selection
+lib/screens/edit_photo_screen.dart  editor (Filters, Adjust, Crop, Erase), live native preview
+lib/screens/crop_editor.dart, erase_editor.dart, drive_screen.dart  editor tools, Drive address bar
+lib/theme.dart                  colour tokens from web/src/routes/layout.css
+ios/Runner/AppDelegate.swift    native side: photo library, filter pipeline, MI-GAN eraser, People
+test/                           packets and a mock-camera session, editor presets, Drive parsing
+tool/                           Mac checks of the native pipeline (ricoh_check.sh, faces_check.sh)
+                                and the model conversions (migan_convert.py, sface_convert.py)
 ```
+
+The filters can be checked on a Mac without a phone: `tool/ricoh_check.sh <photo> <out.jpg>` renders
+a photo through the same Swift pipeline (`ARGS_JSON=<file>` picks another look), and
+`tool/faces_check.sh <folder> <sheet.png>` draws the People grouping of a folder of JPEGs.
 
 ### Protocol sources
 
@@ -192,5 +249,8 @@ start at [AGENTS.md](AGENTS.md).
 - **Fonts:** Geist and Playfair Display are under the SIL Open Font License 1.1.
 - **MI-GAN** (object eraser) by Picsart AI Research, MIT. Model in `assets/models/`, conversion in
   `tool/migan_convert.py`.
+- **SFace** (People: telling faces apart) from the OpenCV Model Zoo, Apache 2.0. Model in
+  `assets/models/`, conversion in `tool/sface_convert.py`, grouping check in `tool/faces_check.sh`.
+  Faces are found and compared on the phone; the face data is kept out of backups.
 - **flutter_blue_plus:** its licence is free for personal and non-profit use only. Commercial use
   needs a paid licence.

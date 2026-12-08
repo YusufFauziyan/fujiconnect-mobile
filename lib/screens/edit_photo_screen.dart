@@ -13,12 +13,13 @@ import '../widgets.dart';
 import 'crop_editor.dart';
 import 'curve_editor.dart';
 import 'erase_editor.dart';
+import 'photos_screen.dart' show sharePhotoFiles;
 
 const _galleryChannel = MethodChannel('dev.fujiconnect/gallery');
 
 enum _EditorTab { presets, adjust, crop, erase }
 
-enum _SaveTarget { copy, compressedCopy, original }
+enum _SaveTarget { share, copy, compressedCopy, original }
 
 /// Everything an undo step restores.
 typedef _Snap = ({
@@ -176,6 +177,7 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
 
   bool get _isIdentity =>
       _adj.isIdentity && _subjectAdj.isIdentity && _backgroundAdj.isIdentity && _skinAdj.isIdentity;
+
   /// Anything to render natively: a look, or erased objects.
   bool get _hasEdits => !_isIdentity || _erase.isNotEmpty;
   bool get _split => !_subjectAdj.isIdentity || !_backgroundAdj.isIdentity || !_skinAdj.isIdentity;
@@ -227,13 +229,23 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
     _ => p,
   };
 
+  /// The crop as shown in the erase tab, in display pixels.
+  Size get _croppedSize => Size(_displaySize!.width * _crop.width, _displaySize!.height * _crop.height);
+
+  /// Strokes come normalized to the cropped view; the pipeline wants them on the whole photo.
   void _addStroke(EraseStrokeInput stroke) => setState(() {
     _checkpoint();
+    final full = _displaySize!, cut = _croppedSize;
+    final r = _crop;
     _erase = [
       ..._erase,
       {
-        'points': [for (final p in stroke.points.map(_toUpright)) ...[p.dx, p.dy]],
-        'r': stroke.radius,
+        'points': [
+          for (final p in stroke.points.map(
+            (p) => Offset(r.left + p.dx * r.width, r.top + p.dy * r.height),
+          )) ...[_toUpright(p).dx, _toUpright(p).dy],
+        ],
+        'r': stroke.radius * cut.longestSide / full.longestSide,
       },
     ];
     _pendingStroke = stroke;
@@ -435,10 +447,12 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
       img.dispose();
     });
     _detection = _detect();
-    _galleryChannel.invokeMethod<bool>('eraseAvailable').then(
-      (ok) => mounted && ok == true ? setState(() => _eraseAvailable = true) : null,
-      onError: (_) {}, // no native eraser (Android, iOS < 15): no Erase tab
-    );
+    _galleryChannel
+        .invokeMethod<bool>('eraseAvailable')
+        .then(
+          (ok) => mounted && ok == true ? setState(() => _eraseAvailable = true) : null,
+          onError: (_) {}, // no native eraser (Android, iOS < 15): no Erase tab
+        );
   }
 
   @override
@@ -472,7 +486,20 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
       lutModel: _preset?.lutModel,
     ),
     if (_erase.isNotEmpty) 'erase': _erase,
+    // Signature filters (Ricoh, Dreamy, ...) render their own look natively; Adjust changes on top
+    // of them go along as the difference from the filter's own settings.
+    if (_extraOverPreset case final extra?) 'extra': extra.toNative(),
   };
+
+  PhotoAdjustments? get _extraOverPreset {
+    final p = _preset;
+    if (p == null || p.lutModel == null) return null;
+    final extra = _adj.relativeTo(p.adjustments * _strength);
+    return extra.isIdentity ? null : extra;
+  }
+
+  /// The render the screen wants: while a slider is held, a quick smaller one ('@live').
+  String get _wantSig => _dragging ? '$_lookSig@live' : _lookSig;
 
   /// Identifies the current look, to tell whether the shown render is up to date.
   String get _lookSig =>
@@ -484,10 +511,13 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
   }
 
   /// Stage 2: renders the preview with the current look. One render at a time; if the look changed
-  /// while it ran, the newest look renders next (never a queue of stale ones).
+  /// while it ran, the newest look renders next (never a queue of stale ones). While a slider is
+  /// held it keeps rendering a smaller copy, so the colour you see while dragging is the real one
+  /// and letting go only sharpens it (no colour jump from the GPU approximation).
   Future<void> _pump() async {
-    if (_inFlight || !mounted || _dragging) return;
-    final sig = _lookSig;
+    if (_inFlight || !mounted) return;
+    final sig = _wantSig;
+    final live = _dragging;
     if (!_hasEdits || sig == _renderedSig) {
       if (_rendering) setState(() => _rendering = false);
       return;
@@ -504,12 +534,18 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
         ...args,
         'maskKey': _maskKey,
         'quality': 0.9,
+        if (live) 'workSide': 900,
       });
       if (mounted && out != null) {
-        setState(() {
-          _rendered = out;
-          _renderedAdj = adj;
-        });
+        // Decode first, then swap image and colour state in one frame: swapping before the decode
+        // showed the old image with the new state for a few frames (a colour flash on release).
+        await precacheImage(MemoryImage(out), context);
+        if (mounted) {
+          setState(() {
+            _rendered = out;
+            _renderedAdj = adj;
+          });
+        }
       }
     } catch (_) {
       // Keep the last good render; the next change tries again.
@@ -544,7 +580,7 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
 
   /// The photo as shown. The latest native render, with any change made since (a slider still
   /// moving, or a render on its way) previewed instantly on the GPU as a colour matrix, so edits
-  /// feel live; when the new render lands it crossfades in. The original for Compare / Original.
+  /// feel live; renders keep landing while a slider moves. The original for Compare / Original.
   Widget _photoView({required bool original}) {
     final rendered = _rendered;
     final useRendered = !original && _hasEdits && rendered != null;
@@ -557,14 +593,9 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
     if (!delta.isIdentity) {
       photo = ColorFiltered(colorFilter: ColorFilter.matrix(buildColorMatrix(delta)), child: photo);
     }
-    photo = RotatedBox(
-      quarterTurns: widget.quarterTurns,
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 220),
-        switchInCurve: Curves.easeOut,
-        child: KeyedSubtree(key: ValueKey(identityHashCode(bytes)), child: photo),
-      ),
-    );
+    // Swapped in place (renders are decoded before they're shown): a crossfade dimmed the photo
+    // halfway, since both images were half transparent.
+    photo = RotatedBox(quarterTurns: widget.quarterTurns, child: photo);
     final tag = widget.heroTag;
     return tag == null ? photo : Hero(tag: tag, child: photo);
   }
@@ -754,23 +785,39 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
     );
   }
 
+  /// The edited photo at full resolution (or the compressed size), as JPEG bytes.
+  Future<Uint8List> _renderFull({bool compressed = false}) async {
+    final full = await widget.loadFullBytes();
+    if (!_hasEdits && !compressed && !_cropped) return full;
+    final rendered = await _galleryChannel.invokeMethod<Uint8List>('applyAdjustments', {
+      'bytes': full,
+      ..._currentArgs,
+      if (_cropped) 'crop': [_crop.left, _crop.top, _crop.width, _crop.height],
+      'maxSide': compressed ? 4096 : 0,
+      'quality': compressed ? 0.80 : 0.95,
+    });
+    return rendered ?? full;
+  }
+
+  Future<void> _share() async {
+    setState(() => _saving = true);
+    try {
+      final out = await _renderFull();
+      final base = widget.fileName.replaceAll(RegExp(r'\.[^.]+$'), '');
+      if (mounted) await sharePhotoFiles(context, [('${base}_edited.jpg', out)]);
+    } catch (e) {
+      if (mounted) showError(context, 'Share failed: $e');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
   Future<void> _save(_SaveTarget target) async {
     final compressed = target == _SaveTarget.compressedCopy;
     setState(() => _saving = true);
     try {
       if (!await Gal.hasPermission()) await Gal.requestPermission();
-      final full = await widget.loadFullBytes();
-      Uint8List result = full;
-      if (_hasEdits || compressed || _cropped) {
-        final rendered = await _galleryChannel.invokeMethod<Uint8List>('applyAdjustments', {
-          'bytes': full,
-          ..._currentArgs,
-          if (_cropped) 'crop': [_crop.left, _crop.top, _crop.width, _crop.height],
-          'maxSide': compressed ? 4096 : 0,
-          'quality': compressed ? 0.80 : 0.95,
-        });
-        if (rendered != null) result = rendered;
-      }
+      final result = await _renderFull(compressed: compressed);
       if (target == _SaveTarget.original) {
         // iOS asks the user to allow the change; Photos keeps the original for Revert.
         await _galleryChannel.invokeMethod<bool>('saveToOriginal', {'id': widget.assetId, 'bytes': result});
@@ -810,6 +857,12 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
                 child: Text('Save Edited Photo', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
               ),
               ListTile(
+                leading: Icon(Icons.adaptive.share),
+                title: const Text('Share'),
+                subtitle: const Text('Send the edited photo to another app, full resolution'),
+                onTap: () => Navigator.of(ctx).pop(_SaveTarget.share),
+              ),
+              ListTile(
                 leading: const Icon(Icons.copy_rounded),
                 title: const Text('Save as copy'),
                 subtitle: const Text('New photo at full resolution; the original stays as it is'),
@@ -828,7 +881,7 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
                 subtitle: Text(
                   widget.assetId != null
                       ? 'Overwrites this photo in Photos (you can revert it there)'
-                      : 'Photos on the camera can only be saved as a copy',
+                      : 'Only photos from your library can be replaced; this one is saved as a copy',
                 ),
                 onTap: () => Navigator.of(ctx).pop(_SaveTarget.original),
               ),
@@ -837,7 +890,8 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
         ),
       ),
     );
-    if (choice != null && mounted) await _save(choice);
+    if (choice == null || !mounted) return;
+    await (choice == _SaveTarget.share ? _share() : _save(choice));
   }
 
   @override
@@ -846,7 +900,7 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
     final curveTool = _selectedParam == _params.length; // the last Adjust chip
     final param = _params[curveTool ? 0 : _selectedParam];
     final val = param.get(_adj);
-    if (!_dragging && _lookSig != _renderedSig && !_inFlight) _scheduleRender();
+    if (_wantSig != _renderedSig && !_inFlight) _scheduleRender();
     final state = AppScope.of(context);
     final customPresets = state.userPresets.entries.map((e) {
       PhotoAdjustments region(String k) => e.value[k] is Map
@@ -939,11 +993,11 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
                   else if (_tab == _EditorTab.erase && _displaySize != null)
                     Positioned.fill(
                       child: EraseEditor(
-                        imageSize: _displaySize!,
+                        imageSize: _croppedSize,
                         radius: _brush,
                         pending: _lookSig != _renderedSig ? _pendingStroke : null,
                         onStroke: _addStroke,
-                        child: _photoView(original: false),
+                        child: _withCrop(_photoView(original: false)),
                       ),
                     )
                   else
@@ -1114,10 +1168,15 @@ class _EditPhotoScreenState extends State<EditPhotoScreen> {
                         max: param.max,
                         onChangeStart: (_) => _dragStart(),
                         onChangeEnd: (_) => _dragEnd(),
-                        onChanged: (v) => setState(() {
-                          _adj = param.set(_adj, v);
-                          _activePreset = 'custom';
-                        }),
+                        onChanged: (v) {
+                          // Detent at 0: within 3% of the range it sticks there, with a tick.
+                          if (v.abs() < (param.max - param.min) * 0.03) v = 0;
+                          if (v == 0 && param.get(_adj) != 0) HapticFeedback.selectionClick();
+                          setState(() {
+                            _adj = param.set(_adj, v);
+                            _activePreset = 'custom';
+                          });
+                        },
                       ),
                     ],
                     SizedBox(

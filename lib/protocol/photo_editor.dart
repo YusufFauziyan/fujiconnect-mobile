@@ -271,6 +271,22 @@ final _acengFlash = PhotoPreset(
   skin: const PhotoAdjustments(brightness: 0.08, tint: 0.04, smooth: 0.40),
 );
 
+/// Dreamy: soft pastel daydream (milky fade, peach-pink cast, lavender skies, glow). Native render
+/// (`renderDreamy`) does the real look; the adjustments here only drive the instant GPU preview.
+final _dreamy = PhotoPreset(
+  id: 'dreamy',
+  name: 'Dreamy',
+  adaptive: true,
+  lutModel: 'dreamy',
+  adjustments: const PhotoAdjustments(
+    curve: [0.10, 0.37, 0.61, 0.80, 0.91],
+    saturation: -0.15,
+    temperature: 0.06,
+    tint: 0.08,
+  ),
+  skin: const PhotoAdjustments(smooth: 0.30),
+);
+
 class PhotoPreset {
   const PhotoPreset({
     required this.id,
@@ -347,6 +363,7 @@ final kPhotoPresets = [
   _g7x,
   _flashGlow,
   _acengFlash,
+  _dreamy,
   PhotoPreset(
     id: 'vivid',
     name: 'Vivid',
@@ -367,12 +384,7 @@ final kPhotoPresets = [
   PhotoPreset(
     id: 'warm_film',
     name: 'Warm Film',
-    adjustments: PhotoAdjustments(
-      contrast: 0.14,
-      saturation: 0.10,
-      temperature: 0.22,
-      fade: 0.12,
-    ),
+    adjustments: PhotoAdjustments(contrast: 0.14, saturation: 0.10, temperature: 0.22, fade: 0.12),
   ),
   PhotoPreset(
     id: 'cool_crisp',

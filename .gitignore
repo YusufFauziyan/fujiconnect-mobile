@@ -49,3 +49,7 @@ app.*.map.json
 *.apk
 *.aab
 /release/
+
+# Local secrets (Google Drive API key): bundled into builds, never committed
+/assets/secrets/*
+!/assets/secrets/.gitkeep

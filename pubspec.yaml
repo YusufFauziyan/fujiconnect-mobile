@@ -30,6 +30,13 @@ flutter:
     - assets/models/MIGAN.mlmodelc/weights/
     - assets/models/MIGAN.mlmodelc/analytics/
     - assets/models/MIGAN-LICENSE.txt
+    - assets/models/SFace.mlmodelc/
+    - assets/models/SFace.mlmodelc/weights/
+    - assets/models/SFace.mlmodelc/analytics/
+    - assets/models/SFace-LICENSE.txt
+    # Git-ignored; holds drive_api_key.txt (see README). Empty folder = no Google Drive.
+    - assets/secrets/
+    - assets/icons/
   shaders:
     - shaders/adjust.frag
 
