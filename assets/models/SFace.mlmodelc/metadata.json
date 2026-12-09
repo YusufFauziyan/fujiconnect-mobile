@@ -14,22 +14,23 @@
         "type" : "MultiArray"
       }
     ],
-    "storagePrecision" : "Float16",
+    "storagePrecision" : "Mixed (Float16, Int8)",
     "modelParameters" : [
 
     ],
-    "specificationVersion" : 6,
+    "specificationVersion" : 7,
     "mlProgramOperationTypeHistogram" : {
-      "Linear" : 1,
-      "Cast" : 2,
-      "Conv" : 27,
-      "Prelu" : 27,
-      "Mul" : 1,
-      "ExpandDims" : 1,
-      "BatchNorm" : 2,
-      "Reshape" : 1,
+      "Ios16.cast" : 2,
+      "Ios16.mul" : 1,
       "Squeeze" : 1,
-      "Sub" : 1
+      "Ios16.prelu" : 27,
+      "Ios16.sub" : 1,
+      "Ios16.batchNorm" : 2,
+      "Ios16.constexprAffineDequantize" : 27,
+      "Ios16.reshape" : 1,
+      "Ios16.linear" : 1,
+      "ExpandDims" : 1,
+      "Ios16.conv" : 27
     },
     "computePrecision" : "Mixed (Float16, Float32, Int32)",
     "isUpdatable" : "0",
@@ -37,12 +38,12 @@
 
     ],
     "availability" : {
-      "macOS" : "12.0",
-      "tvOS" : "15.0",
+      "macOS" : "13.0",
+      "tvOS" : "16.0",
       "visionOS" : "1.0",
-      "watchOS" : "8.0",
-      "iOS" : "15.0",
-      "macCatalyst" : "15.0"
+      "watchOS" : "9.0",
+      "iOS" : "16.0",
+      "macCatalyst" : "16.0"
     },
     "modelType" : {
       "name" : "MLModelType_mlProgram"
@@ -65,7 +66,7 @@
       "com.github.apple.coremltools.version" : "9.0",
       "com.github.apple.coremltools.source_dialect" : "TorchScript"
     },
-    "generatedClassName" : "SFace",
+    "generatedClassName" : "SFace8",
     "method" : "predict"
   }
 ]

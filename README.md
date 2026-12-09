@@ -32,8 +32,13 @@ on your phone.
 - **Google Drive preview:** paste the link of a public Google Drive folder to browse its photos and
   subfolders, with the same sorting, day groups and multi-select as the phone library. Photos are
   saved to the phone only; nothing is ever written to Drive. No Google sign-in needed.
+- **Downloaded:** camera and Drive thumbnails show **Downloaded** when the photo is already on
+  the phone (saved by FujiConnect, or found in the library with the same capture time and file
+  name). **Select all** skips them, so nothing downloads twice.
 - **People:** tap the face button in the phone library or a Drive folder to find the faces on the
-  phone and group the photos by person.
+  phone and group the photos by person. If the scan splits someone into two people (blurred, dark or
+  side-on shots), long-press one of them and tap the other to merge them; **Undo merges** splits
+  them again. Merges are kept on the phone.
 - **Remote shooting:** live view, shutter, shutter speed, aperture, exposure compensation and ISO.
 - **Photo editor (iOS):**
   - **Filters:** Ricoh, Aceng Flash, Dreamy, Film Flash, G7x, Flash Glow, Vivid, Portrait, Warm
@@ -132,10 +137,13 @@ Only public folders work. Private folders need Google sign-in, which the app doe
 2. The first time, the app scans the photos for faces; a bar shows the progress. People appear in
    a row of round photos as they are found (swipe it sideways when there are many).
 3. Tap a person to show only their photos, or **All** for every photo with a face.
+4. One person shown twice? Long-press one, then tap the other to merge them. **Undo merges** in
+   the same menu splits them again.
 
-Everything runs on the phone: Apple's Vision finds the faces and the bundled SFace model tells them
-apart. Results are remembered, so later visits only scan new photos. Side-on, covered or very blurry
-faces count under **All** but can't be matched to a person, and people who look very alike may
+Everything runs on the phone: Apple's Vision finds the faces and the bundled SFace model (8-bit,
+iOS 16 or later) tells them apart. Results are remembered, so later visits only scan new photos. Side-on, covered or very blurry
+faces count under **All** but can't be matched to a person, someone seen in only one photo is
+not listed as a person (the photo stays under **All**), and people who look very alike may
 share a group.
 
 ### 6. Edit a photo

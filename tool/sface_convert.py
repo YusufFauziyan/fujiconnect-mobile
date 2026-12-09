@@ -21,6 +21,11 @@ ref = ort.InferenceSession(src).run(None, {"data": x.numpy()})[0]
 m = ct.convert(tr, inputs=[ct.TensorType(name="data", shape=x.shape)], outputs=[ct.TensorType(name="embedding")],
                convert_to="mlprogram", compute_precision=ct.precision.FLOAT16, minimum_deployment_target=ct.target.iOS15)
 m.short_description = "SFace face embedding (Apache-2.0, OpenCV Zoo). input: aligned 112x112 BGR 0..255; output 128-d"
+# 8-bit weights: 18 MB -> 9 MB (needs iOS 16). Embeddings match FP16 at cosine ~0.997 and
+# tool/faces_check.sh gave the same groups on the three test folders.
+import coremltools.optimize.coreml as cto
+m = cto.linear_quantize_weights(m, cto.OptimizationConfig(
+    global_config=cto.OpLinearQuantizerConfig(mode="linear_symmetric", weight_threshold=512)))
 m.save(out)
 got = ct.models.MLModel(out).predict({"data": x.numpy()})["embedding"]
 n = lambda v: v / np.linalg.norm(v)

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/foundation.dart' show debugPrint, mergeSort;
 import 'package:flutter/gestures.dart';
@@ -16,6 +17,7 @@ import '../protocol/exif.dart';
 import '../protocol/ptpip.dart';
 import '../theme.dart';
 import '../widgets.dart';
+import '../owned.dart';
 import '../protocol/gdrive.dart';
 import 'drive_screen.dart';
 import 'edit_photo_screen.dart';
@@ -290,7 +292,7 @@ class PhotosScreen extends StatefulWidget {
   State<PhotosScreen> createState() => _PhotosScreenState();
 }
 
-class _PhotosScreenState extends State<PhotosScreen> {
+class _PhotosScreenState extends State<PhotosScreen> with SingleTickerProviderStateMixin {
   bool _previewingLocal = false;
   bool _previewingDrive = false;
   final _drive = DriveBrowser();
@@ -308,7 +310,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
   var _faceCount = (done: 0, total: 0); // photos scanned / shown, for the progress line
   final _faceSkipped = <String>{}; // no thumbnail on the phone (iCloud only); retried next launch
   Set<String> _withFaces = {};
-  List<({Uint8List cover, Set<String> ids})> _people = [];
+  List<({Uint8List cover, Set<String> ids, String key, bool merged})> _people = [];
   Set<String>? _person; // the picked person's photos; null = every photo with a face
 
   /// Photos of the shown view (phone library or Drive folder).
@@ -342,11 +344,21 @@ class _PhotosScreenState extends State<PhotosScreen> {
     return await _galleryChannel.invokeListMethod<String>('scanFaces', {'images': got}) ?? [];
   }
 
-  Future<void> _refreshFaceGroups(List<String> ids) async {
-    final m = await _galleryChannel.invokeMapMethod<String, dynamic>('faceGroups', {'ids': ids}) ?? {};
+  /// Regroups; [method] can first merge people (mergePeople) or undo a merge (unmergePerson).
+  Future<void> _refreshFaceGroups(
+    List<String> ids, {
+    String method = 'faceGroups',
+    Map<String, String> extra = const {},
+  }) async {
+    final m = await _galleryChannel.invokeMapMethod<String, dynamic>(method, {'ids': ids, ...extra}) ?? {};
     final people = [
       for (final p in (m['people'] as List? ?? []).cast<Map>())
-        (cover: p['cover'] as Uint8List, ids: {...(p['ids'] as List).cast<String>()}),
+        (
+          cover: p['cover'] as Uint8List,
+          ids: {...(p['ids'] as List).cast<String>()},
+          key: p['key'] as String,
+          merged: p['merged'] as bool? ?? false,
+        ),
     ];
     if (!mounted) return;
     setState(() {
@@ -410,6 +422,74 @@ class _PhotosScreenState extends State<PhotosScreen> {
     }
   }
 
+  /// Long-press on a person: merge them with another person (the same face the scan split), or undo
+  /// earlier merges. Merges are kept on the phone and survive rescans.
+  Future<void> _personMenu(int i) async {
+    final p = _people[i];
+    final others = [
+      for (final (j, o) in _people.indexed)
+        if (j != i) (j, o),
+    ];
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: Text(
+                  'Person ${i + 1} · ${p.ids.length} photos',
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600),
+                ),
+              ),
+              if (others.isNotEmpty) ...[
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(8, 8, 8, 10),
+                  child: Text('Same person as… (tap to merge)'),
+                ),
+                SizedBox(
+                  height: 84,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    children: [
+                      for (final (j, o) in others)
+                        _PersonAvatar(
+                          label: 'Person ${j + 1}',
+                          count: o.ids.length,
+                          cover: o.cover,
+                          selected: false,
+                          onTap: () => Navigator.of(ctx).pop(o.key),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+              if (p.merged)
+                ListTile(
+                  leading: const Icon(Icons.call_split_rounded),
+                  title: const Text('Undo merges'),
+                  subtitle: const Text('Split this person back as the scan found them'),
+                  onTap: () => Navigator.of(ctx).pop(''),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (action == null || !mounted) return;
+    await _refreshFaceGroups(
+      _faceIds,
+      method: action.isEmpty ? 'unmergePerson' : 'mergePeople',
+      extra: action.isEmpty ? {'key': p.key} : {'a': p.key, 'b': action},
+    );
+  }
+
   /// Row of people under the toolbar: All, then each person (most photos first).
   Widget _peopleStrip() {
     final t = context.tokens;
@@ -461,6 +541,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     cover: p.cover,
                     selected: i == picked,
                     onTap: () => setState(() => _person = i == picked ? null : p.ids),
+                    onLongPress: () => _personMenu(i),
                   ),
                 if (_people.isEmpty)
                   Center(
@@ -502,6 +583,14 @@ class _PhotosScreenState extends State<PhotosScreen> {
       (AppScope.read(context).defaultCompressed ? DownloadQuality.compressed : DownloadQuality.original);
   String? _batchStatus;
   double? _batchProgress; // 0..1 over the whole batch while downloading
+  bool _batchCancel = false; // Cancel tapped: stop after the photo in flight
+
+  /// After Cancel: says how many were saved; the selection stays so the rest can be saved later.
+  void _batchStopped(int saved, bool share) {
+    if (!mounted) return;
+    showInfo(context, share ? 'Share cancelled.' : 'Stopped. Saved $saved photo${saved == 1 ? '' : 's'}.');
+  }
+
   final _pointers = <int, Offset>{};
   double? _pinchStartDist;
 
@@ -523,6 +612,11 @@ class _PhotosScreenState extends State<PhotosScreen> {
   int? _lastDragHit;
   Offset? _dragPos;
   Timer? _autoScroll;
+
+  /// Column changes ease in: the grid starts at the old tile size around the fingers and settles.
+  late final _zoomAnim = AnimationController(vsync: this, duration: const Duration(milliseconds: 240));
+  double _zoomFrom = 1;
+  Offset _zoomOrigin = Offset.zero; // in the grid's own coordinates
 
   @override
   void initState() {
@@ -560,8 +654,64 @@ class _PhotosScreenState extends State<PhotosScreen> {
     _autoScroll?.cancel();
     _dateTimer?.cancel();
     _gridScroll.dispose();
+    _zoomAnim.dispose();
     _selTick.dispose();
     super.dispose();
+  }
+
+  /// Long-press peek, like iOS Photos: the photo bigger over a blurred grid. Tap it to open the
+  /// viewer, or tap outside to close.
+  void _peek(Widget preview, VoidCallback open) {
+    HapticFeedback.mediumImpact();
+    final size = MediaQuery.sizeOf(context);
+    showGeneralDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'Close preview',
+      barrierColor: Colors.transparent,
+      transitionDuration: const Duration(milliseconds: 220),
+      transitionBuilder: (_, anim, _, child) {
+        final a = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
+        return FadeTransition(
+          opacity: a,
+          child: ScaleTransition(scale: Tween(begin: 0.92, end: 1.0).animate(a), child: child),
+        );
+      },
+      pageBuilder: (ctx, _, _) => Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              onTap: () => Navigator.of(ctx).pop(),
+              child: BackdropFilter(
+                filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                child: ColoredBox(color: Colors.black.withValues(alpha: 0.35)),
+              ),
+            ),
+          ),
+          Center(
+            child: GestureDetector(
+              onTap: () {
+                Navigator.of(ctx).pop();
+                open();
+              },
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(18),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(maxWidth: size.width * 0.92, maxHeight: size.height * 0.68),
+                  child: preview,
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// "All" in select mode: every photo not already on the phone (or every photo, if all are).
+  static Iterable<T> _fresh<T>(List<T> items, bool Function(T) owned) {
+    final fresh = items.where((x) => !owned(x)).toList();
+    return fresh.isEmpty ? items : fresh;
   }
 
   /// Call after changing a selected set; turns select mode on if needed.
@@ -584,12 +734,39 @@ class _PhotosScreenState extends State<PhotosScreen> {
     return null;
   }
 
-  void _stepColumns(int delta) {
+  /// The photo under the pinch, where in it the fingers were (0..1 down the tile) and how far
+  /// from the grid's top, so the grid can scroll to keep that photo under the fingers.
+  ({Object? item, double frac, double viewY})? _zoomAnchor;
+
+  void _stepColumns(int delta, {Offset? focal}) {
     final next = (_columns + delta).clamp(1, 5);
-    if (next != _columns) {
-      HapticFeedback.selectionClick();
-      setState(() => _columns = next);
+    if (next == _columns) return;
+    HapticFeedback.selectionClick();
+    final grid = _gridKey.currentContext?.findRenderObject() as RenderBox?;
+    if (focal != null && grid != null) {
+      // The tile nearest the fingers (they may rest on a gap or a day header).
+      (Object?, RenderBox)? best;
+      var bestD = double.infinity;
+      for (final MapEntry(:key, :value) in _mountedTiles.entries) {
+        final box = value.mounted ? value.findRenderObject() as RenderBox? : null;
+        if (box == null || !box.hasSize) continue;
+        final d = (box.localToGlobal(box.size.center(Offset.zero)) - focal).distance;
+        if (d < bestD) (best, bestD) = ((key, box), d);
+      }
+      if (best case (final item, final box)) {
+        _zoomAnchor = (
+          item: item,
+          frac: (box.globalToLocal(focal).dy / box.size.height).clamp(0.0, 1.0),
+          viewY: grid.globalToLocal(focal).dy,
+        );
+      }
     }
+    if (grid != null) {
+      _zoomFrom = next / _columns; // new tiles drawn at the old size first
+      _zoomOrigin = focal != null ? grid.globalToLocal(focal) : grid.size.center(Offset.zero);
+      _zoomAnim.forward(from: 0);
+    }
+    setState(() => _columns = next);
   }
 
   void _onGridPointerDown(PointerDownEvent e) {
@@ -607,11 +784,12 @@ class _PhotosScreenState extends State<PhotosScreen> {
       final pts = _pointers.values.toList();
       final dist = (pts[0] - pts[1]).distance;
       final ratio = dist / _pinchStartDist!;
+      final focal = (pts[0] + pts[1]) / 2;
       if (ratio > 1.24) {
-        _stepColumns(-1);
+        _stepColumns(-1, focal: focal);
         _pinchStartDist = dist;
       } else if (ratio < 0.80) {
-        _stepColumns(1);
+        _stepColumns(1, focal: focal);
         _pinchStartDist = dist;
       }
     }
@@ -768,6 +946,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
       if (!share && !await Gal.hasPermission()) await Gal.requestPermission();
       final n = targets.length;
       for (var i = 0; i < n; i++) {
+        if (_batchCancel) break;
         void progress(double done) {
           if (!mounted) return;
           setState(() {
@@ -780,6 +959,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
         final info = await state.wifi.photoInfo(targets[i]);
         if (!info.isJpeg && !share) continue; // Photos takes JPEG only; the share sheet takes any file
         final raw = await state.wifi.getPhoto(info.handle, progress: (read, size) => progress(read / size));
+        if (_batchCancel) break;
         if (info.isJpeg && _quality == DownloadQuality.compressed && mounted) {
           setState(() => _batchStatus = '${i + 1}/$n · Compressing…');
         }
@@ -789,9 +969,12 @@ class _PhotosScreenState extends State<PhotosScreen> {
         }
         final out = await _maybeCompress(raw, _quality, state);
         await Gal.putImageBytes(out, name: info.name.replaceAll(RegExp(r'\.[^.]+$'), ''));
+        unawaited(OwnedPhotos.instance.markSaved(OwnedPhotos.cameraKey(info.name, info.captureDate)));
         saved++;
       }
-      if (share) {
+      if (_batchCancel) {
+        _batchStopped(saved, share);
+      } else if (share) {
         if (mounted) await sharePhotoFiles(context, files);
       } else if (mounted) {
         setState(() {
@@ -806,6 +989,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
     } catch (e) {
       if (mounted) showError(context, 'Save failed: $e');
     } finally {
+      _batchCancel = false;
       if (mounted) {
         setState(() {
           _batchStatus = null;
@@ -826,8 +1010,10 @@ class _PhotosScreenState extends State<PhotosScreen> {
     try {
       if (!share && !await Gal.hasPermission()) await Gal.requestPermission();
       for (var i = 0; i < targets.length; i++) {
+        if (_batchCancel) break;
         if (mounted) setState(() => _batchStatus = '${i + 1} / ${targets.length}');
         final raw = await _loadLocalAsset(targets[i], maxSize: 0);
+        if (_batchCancel) break;
         final out = await _maybeCompress(raw, _quality, state);
         if (share) {
           files.add(('FujiConnect_${i + 1}.jpg', out));
@@ -836,7 +1022,9 @@ class _PhotosScreenState extends State<PhotosScreen> {
         await Gal.putImageBytes(out, name: 'FujiConnect_${DateTime.now().millisecondsSinceEpoch}_$i');
         saved++;
       }
-      if (share) {
+      if (_batchCancel) {
+        _batchStopped(saved, share);
+      } else if (share) {
         if (mounted) await sharePhotoFiles(context, files);
       } else if (mounted) {
         setState(() {
@@ -851,6 +1039,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
     } catch (e) {
       if (mounted) showError(context, 'Save failed: $e');
     } finally {
+      _batchCancel = false;
       if (mounted) setState(() => _batchStatus = null);
     }
   }
@@ -867,24 +1056,39 @@ class _PhotosScreenState extends State<PhotosScreen> {
     final files = <(String, Uint8List)>[];
     try {
       if (!share && !await Gal.hasPermission()) await Gal.requestPermission();
-      for (var i = 0; i < targets.length; i++) {
-        if (mounted) {
-          setState(() {
-            _batchStatus = '${i + 1} / ${targets.length}';
-            _batchProgress = i / targets.length;
-          });
+      // Four at a time, like a browser: one ~10 MB original takes ~3.4 s alone, four together
+      // take about half as long each (measured). Each is saved as soon as it arrives.
+      final n = targets.length;
+      var next = 0, finished = 0;
+      if (mounted) setState(() => _batchProgress = 0);
+      Future<void> worker() async {
+        while (!_batchCancel && next < n) {
+          final img = targets[next++];
+          final raw = await client.download(img.id);
+          if (_batchCancel) return;
+          final out = await _maybeCompress(raw, _quality, state);
+          final name = img.name.replaceAll(RegExp(r'\.[^.]+$'), '');
+          if (share) {
+            files.add(('$name.jpg', out));
+          } else {
+            await Gal.putImageBytes(out, name: name);
+            unawaited(OwnedPhotos.instance.markSaved(OwnedPhotos.driveKey(img.id)));
+            saved++;
+          }
+          finished++;
+          if (mounted) {
+            setState(() {
+              _batchStatus = '$finished / $n';
+              _batchProgress = finished / n;
+            });
+          }
         }
-        final raw = await client.download(targets[i].id);
-        final out = await _maybeCompress(raw, _quality, state);
-        final name = targets[i].name.replaceAll(RegExp(r'\.[^.]+$'), '');
-        if (share) {
-          files.add(('$name.jpg', out));
-          continue;
-        }
-        await Gal.putImageBytes(out, name: name);
-        saved++;
       }
-      if (share) {
+
+      await Future.wait([for (var w = 0; w < math.min(4, n); w++) worker()]);
+      if (_batchCancel) {
+        _batchStopped(saved, share);
+      } else if (share) {
         if (mounted) await sharePhotoFiles(context, files);
       } else if (mounted) {
         setState(() {
@@ -899,6 +1103,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
     } catch (e) {
       if (mounted) showError(context, 'Save failed: $e');
     } finally {
+      _batchCancel = false;
       if (mounted) {
         setState(() {
           _batchStatus = null;
@@ -949,7 +1154,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
             ListenableBuilder(
               listenable: _selTick,
               builder: (context, _) => TextButton(
-                onPressed: onToggleSelectAll,
+                onPressed: _batchStatus != null ? null : onToggleSelectAll,
                 style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                 child: Text(selectedCount() == totalCount ? 'Clear' : 'All'),
               ),
@@ -1053,11 +1258,18 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     ],
                   ),
                 ),
-                IconButton.filledTonal(
-                  tooltip: 'Share',
-                  onPressed: count == 0 || busy ? null : onShare,
-                  icon: Icon(Icons.adaptive.share, size: 20),
-                ),
+                if (busy)
+                  IconButton.filledTonal(
+                    tooltip: 'Cancel',
+                    onPressed: _batchCancel ? null : () => setState(() => _batchCancel = true),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  )
+                else
+                  IconButton.filledTonal(
+                    tooltip: 'Share',
+                    onPressed: count == 0 ? null : onShare,
+                    icon: Icon(Icons.adaptive.share, size: 20),
+                  ),
                 const SizedBox(width: 6),
                 FilledButton.icon(
                   onPressed: count == 0 || busy ? null : onSave,
@@ -1071,7 +1283,10 @@ class _PhotosScreenState extends State<PhotosScreen> {
                           child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                         )
                       : const Icon(Icons.download_rounded, size: 18),
-                  label: Text(_batchStatus ?? 'Save', style: const TextStyle(fontSize: 14)),
+                  label: Text(
+                    _batchCancel ? 'Stopping…' : _batchStatus ?? 'Save',
+                    style: const TextStyle(fontSize: 14),
+                  ),
                 ),
               ],
             ),
@@ -1100,6 +1315,8 @@ class _PhotosScreenState extends State<PhotosScreen> {
     required Future<void> Function()? onRefresh,
     required Widget Function(T item) tileBuilder,
     required void Function(int flatIndex) onOpenViewer,
+    bool Function(T item)? owned, // already on the phone: badged, and skipped by "Select all"
+    Widget Function(T item)? previewBuilder, // long-press peek (bigger image); else the tile
   }) {
     final t = context.tokens;
     final scheme = Theme.of(context).colorScheme;
@@ -1119,7 +1336,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
       onPointerCancel: _onGridPointerUp,
       child: GestureDetector(
         dragStartBehavior: DragStartBehavior.down, // anchor on the photo first touched
-        onHorizontalDragStart: _selectMode
+        onHorizontalDragStart: _selectMode && _batchStatus == null
             ? (d) {
                 final hit = _hitTestTile(d.globalPosition);
                 if (hit != null) _startDragSelect(order, selectedSet, hit, d.globalPosition);
@@ -1145,6 +1362,26 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     for (var i = 0; i < g.items.length; i += _columns) (g, i),
                 ],
               ];
+              // After a pinch changed the columns: scroll so the pinched photo stays under the fingers.
+              if (_zoomAnchor case final a?) {
+                _zoomAnchor = null;
+                final g = groups.where((g) => g.items.contains(a.item)).firstOrNull;
+                if (g != null) {
+                  final j = g.items.indexOf(a.item as T);
+                  final rowStart = j - j % _columns;
+                  var y = 4.0; // the list's top padding
+                  for (final (rg, start) in rows) {
+                    if (identical(rg, g) && start == rowStart) break;
+                    y += start < 0 ? headerH : tileH + spacing;
+                  }
+                  final target = y + a.frac * tileH - a.viewY;
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (!_gridScroll.hasClients) return;
+                    final p = _gridScroll.position;
+                    _gridScroll.jumpTo(target.clamp(p.minScrollExtent, p.maxScrollExtent));
+                  });
+                }
+              }
               Widget header(_DayGroup<T> g) {
                 final folded = _foldedDays.contains(g.key);
                 return Row(
@@ -1186,7 +1423,10 @@ class _PhotosScreenState extends State<PhotosScreen> {
                     ListenableBuilder(
                       listenable: _selTick,
                       builder: (context, _) {
-                        final allOn = g.items.isNotEmpty && g.items.every(selectedSet.contains);
+                        // "Select all" leaves out photos already on the phone (all of them if that's all).
+                        final fresh = owned == null ? g.items : g.items.where((x) => !owned(x)).toList();
+                        final targets = fresh.isEmpty ? g.items : fresh;
+                        final allOn = targets.isNotEmpty && targets.every(selectedSet.contains);
                         return TextButton(
                           onPressed: _batchStatus != null
                               ? null
@@ -1194,7 +1434,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                                   if (allOn) {
                                     selectedSet.removeAll(g.items);
                                   } else {
-                                    selectedSet.addAll(g.items);
+                                    selectedSet.addAll(targets);
                                   }
                                   _selectionChanged();
                                 },
@@ -1218,64 +1458,96 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 isSelected: () => selectedSet.contains(item),
                 radius: radius,
                 selectMode: _selectMode,
-                onLongPressStart: (d) =>
-                    _startDragSelect(order, selectedSet, item, d.globalPosition, forceSelect: true),
-                onLongPressMoveUpdate: (d) => _dragMove(d.globalPosition),
-                onLongPressEnd: (_) => _endDragSelect(),
+                // Long-press peeks at the photo (selecting is the Select button's job).
+                onLongPressStart: (_) => _peek(
+                  previewBuilder?.call(item) ??
+                      SizedBox.square(
+                        dimension: MediaQuery.sizeOf(context).width * 0.8,
+                        child: tileBuilder(item),
+                      ),
+                  () => onOpenViewer(flatItems.indexOf(item)),
+                ),
+                onLongPressMoveUpdate: (_) {},
+                onLongPressEnd: (_) {},
                 onTap: () {
                   if (_selectMode) {
+                    if (_batchStatus != null) return; // the selection is being saved
                     if (!selectedSet.remove(item)) selectedSet.add(item);
                     _selTick.value++;
                   } else {
                     onOpenViewer(flatItems.indexOf(item));
                   }
                 },
-                child: tileBuilder(item),
+                child: owned == null
+                    ? tileBuilder(item)
+                    : Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          tileBuilder(item),
+                          ListenableBuilder(
+                            listenable: OwnedPhotos.instance,
+                            builder: (_, _) => owned(item) ? const _OwnedBadge() : const SizedBox.shrink(),
+                          ),
+                        ],
+                      ),
               );
 
-              return CustomScrollView(
-                key: _gridKey,
-                controller: _gridScroll,
-                physics: const AlwaysScrollableScrollPhysics(),
-                slivers: [
-                  SliverPadding(
-                    padding: EdgeInsets.fromLTRB(
-                      12,
-                      4,
-                      12,
-                      _selectMode
-                          ? MediaQuery.paddingOf(context).bottom + _selectionBarSpace
-                          : tabBarClearance,
-                    ),
-                    sliver: SliverVariedExtentList.builder(
-                      itemCount: rows.length,
-                      itemExtentBuilder: (i, _) => i >= rows.length
-                          ? null
-                          : rows[i].$2 < 0
-                          ? headerH
-                          : tileH + spacing,
-                      itemBuilder: (context, i) {
-                        final (g, start) = rows[i];
-                        if (start < 0) return Align(alignment: Alignment.bottomCenter, child: header(g));
-                        return Padding(
-                          padding: const EdgeInsets.only(bottom: spacing),
-                          child: Row(
-                            children: [
-                              for (var k = 0; k < _columns; k++) ...[
-                                if (k > 0) const SizedBox(width: spacing),
-                                SizedBox(
-                                  width: tileW,
-                                  height: tileH,
-                                  child: start + k < g.items.length ? tileFor(g.items[start + k]) : null,
-                                ),
+              return AnimatedBuilder(
+                animation: _zoomAnim,
+                builder: (context, child) {
+                  final t = Curves.easeOutCubic.transform(_zoomAnim.value);
+                  final k = _zoomFrom + (1 - _zoomFrom) * t;
+                  return Transform(
+                    transform: Matrix4.identity()
+                      ..translateByDouble(_zoomOrigin.dx * (1 - k), _zoomOrigin.dy * (1 - k), 0, 1)
+                      ..scaleByDouble(k, k, 1, 1),
+                    child: child,
+                  );
+                },
+                child: CustomScrollView(
+                  key: _gridKey,
+                  controller: _gridScroll,
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  slivers: [
+                    SliverPadding(
+                      padding: EdgeInsets.fromLTRB(
+                        12,
+                        4,
+                        12,
+                        _selectMode
+                            ? MediaQuery.paddingOf(context).bottom + _selectionBarSpace
+                            : tabBarClearance,
+                      ),
+                      sliver: SliverVariedExtentList.builder(
+                        itemCount: rows.length,
+                        itemExtentBuilder: (i, _) => i >= rows.length
+                            ? null
+                            : rows[i].$2 < 0
+                            ? headerH
+                            : tileH + spacing,
+                        itemBuilder: (context, i) {
+                          final (g, start) = rows[i];
+                          if (start < 0) return Align(alignment: Alignment.bottomCenter, child: header(g));
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: spacing),
+                            child: Row(
+                              children: [
+                                for (var k = 0; k < _columns; k++) ...[
+                                  if (k > 0) const SizedBox(width: spacing),
+                                  SizedBox(
+                                    width: tileW,
+                                    height: tileH,
+                                    child: start + k < g.items.length ? tileFor(g.items[start + k]) : null,
+                                  ),
+                                ],
                               ],
-                            ],
-                          ),
-                        );
-                      },
+                            ),
+                          );
+                        },
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               );
             },
           ),
@@ -1331,6 +1603,14 @@ class _PhotosScreenState extends State<PhotosScreen> {
       }
     });
     final orderMap = <int, int>{for (final (i, h) in handles.indexed) h: i};
+    bool camOwned(int h) {
+      final info = state.wifi.cachedInfo(h);
+      if (info == null) return false;
+      final key = OwnedPhotos.cameraKey(info.name, info.captureDate);
+      OwnedPhotos.instance.check(key, info.captureDate, info.name);
+      return OwnedPhotos.instance.has(key);
+    }
+
     final groups = _groupByDay<int>(handles, (h) => state.cachedDate(h) ?? _cameraDates[h]);
     final sortMenu = SortPill<CameraSort>(
       current: state.cameraSort,
@@ -1370,7 +1650,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 if (_selectedHandles.length == handles.length) {
                   _selectedHandles.clear();
                 } else {
-                  _selectedHandles.addAll(handles);
+                  _selectedHandles.addAll(_fresh(handles, camOwned));
                 }
                 _selTick.value++;
               },
@@ -1384,6 +1664,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 // No pull to refresh on the camera: re-running the gallery setup mid-session
                 // stalled the camera (SetDevicePropValue DF28 unanswered, 2026-12-07).
                 onRefresh: null,
+                owned: camOwned,
                 tileBuilder: (h) => ThumbImage(
                   handle: h,
                   order: orderMap[h] ?? 0,
@@ -1430,6 +1711,15 @@ class _PhotosScreenState extends State<PhotosScreen> {
     final all = folder?.images ?? const <DriveImage>[];
     final images = _sortDrive(all.where((d) => _faceShown(d.id)).toList(), sort);
     final byId = {for (final d in images) d.id: d};
+    bool driveOwned(String id) {
+      final key = OwnedPhotos.driveKey(id);
+      if (byId[id] case final d?) {
+        // Only an EXIF capture time can match the library (taken falls back to the upload time).
+        OwnedPhotos.instance.check(key, d.taken == d.uploaded ? null : d.taken, d.name);
+      }
+      return OwnedPhotos.instance.has(key);
+    }
+
     final flatIds = images.map((d) => d.id).toList();
     final groups = _groupDrive(images, sort);
     final sortMenu = SortPill<LibrarySort>(
@@ -1498,7 +1788,7 @@ class _PhotosScreenState extends State<PhotosScreen> {
                 if (_selectedDriveIds.length == flatIds.length) {
                   _selectedDriveIds.clear();
                 } else {
-                  _selectedDriveIds.addAll(flatIds);
+                  _selectedDriveIds.addAll(_fresh(flatIds, driveOwned));
                 }
                 _selTick.value++;
               },
@@ -1579,6 +1869,21 @@ class _PhotosScreenState extends State<PhotosScreen> {
                       groups: groups,
                       selectedSet: _selectedDriveIds,
                       onRefresh: _drive.refresh,
+                      owned: driveOwned,
+                      previewBuilder: (id) {
+                        final d = byId[id];
+                        final small = d?.thumbUrl(400);
+                        return Image.network(
+                          d?.thumbUrl(1600) ?? '',
+                          gaplessPlayback: true,
+                          // The grid's thumbnail stands in until the big one arrives.
+                          loadingBuilder: (_, child, progress) => progress == null || small == null
+                              ? child
+                              : Image.network(small, cacheWidth: 400, gaplessPlayback: true),
+                          errorBuilder: (_, _, _) =>
+                              Icon(Icons.broken_image_outlined, color: t.mutedForeground),
+                        );
+                      },
                       tileBuilder: (id) {
                         final url = byId[id]?.thumbUrl(400);
                         return ColoredBox(
@@ -1748,6 +2053,15 @@ class _PhotosScreenState extends State<PhotosScreen> {
                       groups: groups,
                       selectedSet: _selectedLocalIds,
                       onRefresh: _loadLocalGallery,
+                      previewBuilder: (id) => FutureBuilder<Uint8List>(
+                        future: _loadLocalAsset(id, maxSize: 1600),
+                        builder: (_, snap) => snap.hasData
+                            ? Image.memory(snap.data!, gaplessPlayback: true)
+                            : SizedBox.square(
+                                dimension: MediaQuery.sizeOf(context).width * 0.8,
+                                child: _LocalThumb(id: id, loader: _thumbs),
+                              ),
+                      ),
                       tileBuilder: (id) => ColoredBox(
                         color: t.muted,
                         child: _LocalThumb(
@@ -1905,7 +2219,7 @@ class _ZoomStage extends StatefulWidget {
   State<_ZoomStage> createState() => _ZoomStageState();
 }
 
-class _ZoomStageState extends State<_ZoomStage> {
+class _ZoomStageState extends State<_ZoomStage> with SingleTickerProviderStateMixin {
   final _controller = TransformationController();
   double _scale = 1.0;
   double _dragY = 0; // swipe-to-close offset
@@ -1924,54 +2238,70 @@ class _ZoomStageState extends State<_ZoomStage> {
 
   @override
   void dispose() {
+    _anim.dispose();
     _controller.dispose();
     super.dispose();
   }
 
+  Offset? _tapPos;
+  bool _pinched = false; // a second finger joined: this touch is a zoom, not a swipe
+
+  late final AnimationController _anim =
+      AnimationController(vsync: this, duration: const Duration(milliseconds: 260))..addListener(
+        () => _controller.value = _tween.evaluate(CurveTween(curve: Curves.easeOutCubic).animate(_anim)),
+      );
+  Matrix4Tween _tween = Matrix4Tween(begin: Matrix4.identity(), end: Matrix4.identity());
+
+  /// Eases to [target], keeping the double-tapped point under the finger.
   void _setScale(double target) {
-    final clamped = target.clamp(1.0, 5.0);
-    _controller.value = Matrix4.identity()..scaleByDouble(clamped, clamped, 1.0, 1.0);
+    final s = target.clamp(1.0, 5.0);
+    final p = _tapPos ?? Offset.zero;
+    final end = s <= 1
+        ? Matrix4.identity()
+        : (Matrix4.identity()
+            ..translateByDouble(-p.dx * (s - 1), -p.dy * (s - 1), 0, 1)
+            ..scaleByDouble(s, s, 1.0, 1.0));
+    _tween = Matrix4Tween(begin: _controller.value.clone(), end: end);
+    _anim.forward(from: 0);
+  }
+
+  void _swipeEnd(double v) {
+    final flung = v.abs() > 700;
+    final goUp = _dragY < 0 && (_dragY.abs() > 110 || (flung && v < 0));
+    final goDown = _dragY > 0 && (_dragY > 110 || (flung && v > 0));
+    if (goUp && widget.onSwipeUp != null) {
+      HapticFeedback.lightImpact();
+      // Leave the photo where the finger let go: it flies from there into the editor
+      // (Hero). Once the flight has picked it up, put it back here unseen.
+      unawaited(widget.onSwipeUp!());
+      Future<void>.delayed(const Duration(milliseconds: 150), () {
+        if (!mounted) return;
+        setState(() => _dragY = 0); // _dragging is still true: no animation
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted) setState(() => _dragging = false);
+        });
+      });
+    } else if (goDown || (goUp && widget.onSwipeUp == null)) {
+      HapticFeedback.lightImpact();
+      Navigator.of(context).maybePop();
+    } else {
+      setState(() {
+        _dragging = false;
+        _dragY = 0; // spring back
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    // While zoomed in the drag pans the photo. Otherwise: swipe down (or up with no editor) closes
-    // like iOS Photos; swipe up opens the editor when onSwipeUp is given.
-    final canClose = _scale <= 1.01;
+    // One recognizer for everything (the viewer's own): a pinch zooms, one finger pans when zoomed,
+    // and at normal size a vertical swipe closes (down) or opens the editor (up). A separate
+    // vertical-drag recognizer used to win the touch before the second finger landed, so pinches
+    // often failed.
     final shrink = 1 - (_dragY.abs() / 1200).clamp(0.0, 0.25);
     return GestureDetector(
+      onDoubleTapDown: (d) => _tapPos = d.localPosition,
       onDoubleTap: () => _setScale(_scale > 1.2 ? 1.0 : 2.5),
-      onVerticalDragStart: canClose ? (_) => setState(() => _dragging = true) : null,
-      onVerticalDragUpdate: canClose ? (d) => setState(() => _dragY += d.delta.dy) : null,
-      onVerticalDragEnd: canClose
-          ? (d) {
-              final v = d.velocity.pixelsPerSecond.dy;
-              final flung = v.abs() > 700;
-              final goUp = _dragY < 0 && (_dragY.abs() > 110 || (flung && v < 0));
-              final goDown = _dragY > 0 && (_dragY > 110 || (flung && v > 0));
-              if (goUp && widget.onSwipeUp != null) {
-                HapticFeedback.lightImpact();
-                // Leave the photo where the finger let go: it flies from there into the editor
-                // (Hero). Once the flight has picked it up, put it back here unseen.
-                unawaited(widget.onSwipeUp!());
-                Future<void>.delayed(const Duration(milliseconds: 150), () {
-                  if (!mounted) return;
-                  setState(() => _dragY = 0); // _dragging is still true: no animation
-                  WidgetsBinding.instance.addPostFrameCallback((_) {
-                    if (mounted) setState(() => _dragging = false);
-                  });
-                });
-              } else if (goDown || (goUp && widget.onSwipeUp == null)) {
-                HapticFeedback.lightImpact();
-                Navigator.of(context).maybePop();
-              } else {
-                setState(() {
-                  _dragging = false;
-                  _dragY = 0; // spring back
-                });
-              }
-            }
-          : null,
       child: AnimatedContainer(
         duration: _dragging ? Duration.zero : const Duration(milliseconds: 220),
         curve: Curves.easeOutCubic,
@@ -1981,6 +2311,28 @@ class _ZoomStageState extends State<_ZoomStage> {
           transformationController: _controller,
           minScale: 1.0,
           maxScale: 5.0,
+          onInteractionStart: (d) {
+            _anim.stop();
+            _pinched = d.pointerCount > 1 || _scale > 1.01;
+          },
+          onInteractionUpdate: (d) {
+            if (d.pointerCount > 1 && !_pinched) {
+              _pinched = true;
+              setState(() {
+                _dragging = false;
+                _dragY = 0; // it was the start of a pinch, not a swipe
+              });
+            }
+            if (_pinched) return;
+            setState(() {
+              _dragging = true;
+              _dragY += d.focalPointDelta.dy;
+            });
+          },
+          onInteractionEnd: (d) {
+            if (_pinched) return;
+            _swipeEnd(d.velocity.pixelsPerSecond.dy);
+          },
           child: Center(child: widget.child),
         ),
       ),
@@ -2372,7 +2724,9 @@ class _DriveViewerScreenState extends State<_DriveViewerScreen> {
     await _busy('Save', () async {
       if (!await Gal.hasPermission()) await Gal.requestPermission();
       final out = await _maybeCompress(await widget.client.download(img.id), q, state);
-      await Gal.putImageBytes(out, name: 'FujiConnect_${DateTime.now().millisecondsSinceEpoch}');
+      // The Drive file's own name, so the library match (OwnedPhotos) also finds it later.
+      await Gal.putImageBytes(out, name: img.name.replaceAll(RegExp(r'\.[^.]+$'), ''));
+      unawaited(OwnedPhotos.instance.markSaved(OwnedPhotos.driveKey(img.id)));
       if (mounted) {
         showInfo(
           context,
@@ -2674,18 +3028,49 @@ class _PeopleButton extends StatelessWidget {
 }
 
 /// One round avatar in the people row.
+/// "Downloaded" on a camera or Drive thumbnail: this photo is already in the phone's library.
+class _OwnedBadge extends StatelessWidget {
+  const _OwnedBadge();
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.bottomLeft,
+    child: Container(
+      margin: const EdgeInsets.all(4),
+      padding: const EdgeInsets.fromLTRB(4, 2, 6, 2),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.55),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: const Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.check_circle_rounded, size: 11, color: Colors.white),
+          SizedBox(width: 3),
+          Text(
+            'Downloaded',
+            style: TextStyle(fontSize: 9.5, fontWeight: FontWeight.w600, color: Colors.white),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class _PersonAvatar extends StatelessWidget {
   const _PersonAvatar({
     required this.label,
     required this.count,
     required this.selected,
     required this.onTap,
+    this.onLongPress,
     this.cover,
   });
   final String label;
   final int count;
   final bool selected;
   final VoidCallback onTap;
+  final VoidCallback? onLongPress;
   final Uint8List? cover; // null: the "All" bubble
 
   @override
@@ -2694,6 +3079,7 @@ class _PersonAvatar extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     return GestureDetector(
       onTap: onTap,
+      onLongPress: onLongPress,
       child: SizedBox(
         width: 64,
         child: Column(
@@ -2949,6 +3335,7 @@ class _ViewerScreenState extends State<ViewerScreen> {
       );
       final out = await _maybeCompress(raw, q, state);
       await Gal.putImageBytes(out, name: info.name.replaceAll(RegExp(r'\.[^.]+$'), ''));
+      unawaited(OwnedPhotos.instance.markSaved(OwnedPhotos.cameraKey(info.name, info.captureDate)));
       if (mounted) {
         showInfo(context, '${info.name} saved (${formatBytes(out.length)}).');
       }

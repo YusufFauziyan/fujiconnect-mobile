@@ -149,7 +149,7 @@ import Vision
             DispatchQueue.main.async { result(FlutterStandardTypedData(bytes: data)) }
           }
         }
-      case "facesPending", "scanFaces", "faceGroups":
+      case "facesPending", "scanFaces", "faceGroups", "mergePeople", "unmergePerson":
         let args = (call.arguments as? [String: Any]) ?? [:]
         let ids = (args["ids"] as? [String]) ?? []
         FaceStore.queue.async {
@@ -177,10 +177,20 @@ import Vision
             }
             out = done
           default:
+            if call.method == "mergePeople", let a = args["a"] as? String, let b = args["b"] as? String {
+              FaceStore.merge(ids, a, b)
+            }
+            if call.method == "unmergePerson", let key = args["key"] as? String { FaceStore.unmerge(ids, key) }
             FaceStore.saveIfNeeded()
             out = FaceStore.groups(ids)
           }
           DispatchQueue.main.async { result(out) }
+        }
+      case "ownedInLibrary":
+        let items = ((call.arguments as? [String: Any])?["items"] as? [[Any]]) ?? []
+        DispatchQueue.global(qos: .utility).async {
+          let found = AppDelegate.ownedInLibrary(items)
+          DispatchQueue.main.async { result(found) }
         }
       case "openUrl":
         if let s = (call.arguments as? [String: Any])?["url"] as? String, let url = URL(string: s) {
@@ -471,6 +481,33 @@ import Vision
 
   /// MI-GAN eraser model, bundled as a Flutter asset (precompiled .mlmodelc); nil before iOS 15.
   /// SFace face embedding for People (Apache-2.0, OpenCV Zoo); nil leaves People as "has a face" only.
+  /// Keys of the photos ([key, capture time in epoch seconds, file name]) already in the library:
+  /// an asset taken in the same second (±1) whose file name matches without the extension. The name
+  /// check keeps a burst (many shots in one second) from all counting as owned.
+  static func ownedInLibrary(_ items: [[Any]]) -> [String] {
+    guard #available(iOS 14, *) else { return [] }
+    let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+    guard auth == .authorized || auth == .limited else { return [] }
+    var wanted: [Int: [(key: String, stem: String)]] = [:]
+    for it in items {
+      guard it.count == 3, let key = it[0] as? String, let t = (it[1] as? NSNumber)?.intValue,
+        let name = it[2] as? String
+      else { continue }
+      let stem = (name as NSString).deletingPathExtension.lowercased()
+      for d in -1...1 { wanted[t + d, default: []].append((key, stem)) }
+    }
+    guard !wanted.isEmpty else { return [] }
+    var found = Set<String>()
+    PHAsset.fetchAssets(with: .image, options: nil).enumerateObjects { a, _, _ in
+      guard let d = a.creationDate, let cands = wanted[Int(d.timeIntervalSince1970)] else { return }
+      let names = Set(PHAssetResource.assetResources(for: a).map {
+        ($0.originalFilename as NSString).deletingPathExtension.lowercased()
+      })
+      for c in cands where names.contains(c.stem) { found.insert(c.key) }
+    }
+    return Array(found)
+  }
+
   static let faceModel: MLModel? = {
     guard #available(iOS 15, *) else { return nil }
     let key = FlutterDartProject.lookupKey(forAsset: "assets/models/SFace.mlmodelc")
@@ -2116,8 +2153,17 @@ enum FaceIndex {
   static var minSimilarity: Float = 0.4
   /// Faces turned further than this (|yaw|, radians; Vision reports 45° steps) aren't grouped.
   static let maxYaw: Float = 1.0
-  /// Groups smaller than this are left out of the person list (1: everyone, as asked).
-  static let minGroup = 1
+  /// Groups smaller than this are left out of the person list (their photos stay under All). A face
+  /// seen once was nearly always a blurred, cut-off or turned shot of someone already listed (8 of 8
+  /// in a 6-person Drive set); neither similarity nor sharpness told them apart.
+  static let minGroup = 2
+  /// Groups this small are usually blurred, turned or odd-expression shots of someone already found.
+  /// They join the bigger group they're most like when the match is at least [absorbSimilarity].
+  /// Measured with tool/faces_check.sh: such leftovers matched their own person at 0.35–0.39, but
+  /// different people also reach 0.32–0.36, so lower values merge strangers. The rest is left to the
+  /// user's "Merge with…" (FaceStore.merge).
+  static let smallGroup = 5
+  static var absorbSimilarity: Float = 0.34
   /// Scan size: 1024 px keeps faces in group shots big enough to recognise.
   static let scanSide: CGFloat = 1024
 
@@ -2288,7 +2334,18 @@ enum FaceIndex {
         }
       }
     }
-    return (0..<k).filter { alive[$0] }.map { members[$0].sorted() }.sorted { $0.count > $1.count }
+    // 3. Small leftovers join their closest big group, judged against the big groups as they stood
+    // (so the order of joins doesn't matter).
+    let big = (0..<k).filter { alive[$0] && members[$0].count > smallGroup }
+    var joined: [Int: [Int]] = [:]
+    for c in 0..<k where alive[c] && members[c].count <= smallGroup {
+      guard let b = big.max(by: { link(c, $0) < link(c, $1) }), link(c, b) >= absorbSimilarity else { continue }
+      joined[b, default: []] += members[c]
+      alive[c] = false
+    }
+    for (b, extra) in joined { members[b] += extra }
+    return (0..<k).filter { alive[$0] }.map { members[$0].sorted() }
+      .sorted { $0.count != $1.count ? $0.count > $1.count : $0[0] < $1[0] }
   }
 
   static func jpegData(_ cg: CGImage, maxSide: CGFloat) -> Data? {
@@ -2355,6 +2412,21 @@ enum FaceStore {
     }
   }()
 
+  /// "These faces are one person", from the user's Merge: face key ("photoId#index") → person label.
+  private static let labelsURL = url.deletingLastPathComponent().appendingPathComponent("face-people.plist")
+  static var labels: [String: String] = {
+    guard let data = try? Data(contentsOf: labelsURL) else { return [:] }
+    return (try? PropertyListDecoder().decode([String: String].self, from: data)) ?? [:]
+  }()
+
+  private static func write(_ data: Data?, to url: URL) {
+    guard let data, (try? data.write(to: url, options: .atomic)) != nil else { return }
+    var u = url
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try? u.setResourceValues(values)
+  }
+
   static func record(_ id: String, _ faces: [FaceIndex.Face]) {
     byPhoto[id] = faces
     dirty = true
@@ -2368,35 +2440,79 @@ enum FaceStore {
     let raw = byPhoto.mapValues { $0.map { Stored(print: $0.print.withUnsafeBufferPointer { Data(buffer: $0) }, crop: $0.crop) } }
     let enc = PropertyListEncoder()
     enc.outputFormat = .binary
-    guard (try? enc.encode(raw).write(to: url, options: .atomic)) != nil else { return }
-    var u = url
-    var values = URLResourceValues()
-    values.isExcludedFromBackup = true
-    try? u.setResourceValues(values)
+    write(try? enc.encode(raw), to: url)
+  }
+
+  /// The faces of these photos grouped into people (indices into keys), the user's merges applied.
+  private static func cluster(_ ids: [String]) -> (withFaces: [String], prints: [[Float]],
+    keys: [String], crops: [Data], groups: [[Int]]) {
+    var withFaces: [String] = [], prints: [[Float]] = [], keys: [String] = [], crops: [Data] = []
+    for id in ids {
+      guard let faces = byPhoto[id], !faces.isEmpty else { continue }
+      withFaces.append(id)
+      for (i, f) in faces.enumerated() where !f.print.isEmpty {
+        prints.append(f.print)
+        keys.append("\(id)#\(i)")
+        crops.append(f.crop)
+      }
+    }
+    let groups = FaceIndex.group(prints)
+    // Groups holding faces with the same label are one person.
+    var parent = Array(groups.indices)
+    func root(_ x: Int) -> Int { parent[x] == x ? x : root(parent[x]) }
+    var first: [String: Int] = [:]
+    for (g, members) in groups.enumerated() {
+      for i in members {
+        guard let l = labels[keys[i]] else { continue }
+        if let f = first[l] { parent[root(g)] = root(f) } else { first[l] = g }
+      }
+    }
+    var merged: [Int: [Int]] = [:]
+    for g in groups.indices { merged[root(g), default: []] += groups[g] }
+    let people = merged.values.map { $0.sorted() }
+      .sorted { $0.count != $1.count ? $0.count > $1.count : $0[0] < $1[0] }
+    return (withFaces, prints, keys, crops, people)
+  }
+
+  /// The user says the people holding faces [a] and [b] are one: label every face of both alike.
+  static func merge(_ ids: [String], _ a: String, _ b: String) {
+    let c = cluster(ids)
+    let faces = c.groups.filter { $0.contains { [a, b].contains(c.keys[$0]) } }.flatMap { $0 }.map { c.keys[$0] }
+    let old = Set(faces.compactMap { labels[$0] })
+    let label = old.first ?? UUID().uuidString
+    for (k, l) in labels where old.contains(l) { labels[k] = label }  // earlier merges stay together
+    for k in faces { labels[k] = label }
+    saveLabels()
+  }
+
+  /// Undoes the user's merges for the person holding face [key].
+  static func unmerge(_ ids: [String], _ key: String) {
+    let c = cluster(ids)
+    guard let g = c.groups.first(where: { $0.contains { c.keys[$0] == key } }) else { return }
+    let old = Set(g.compactMap { labels[c.keys[$0]] })
+    labels = labels.filter { !old.contains($0.value) }
+    saveLabels()
+  }
+
+  private static func saveLabels() {
+    let enc = PropertyListEncoder()
+    enc.outputFormat = .binary
+    write(try? enc.encode(labels), to: labelsURL)
   }
 
   /// For these photos: which show a face, and the people (big enough groups) with a cover face.
   static func groups(_ ids: [String]) -> [String: Any] {
-    var withFaces: [String] = []
-    var prints: [[Float]] = []
-    var owners: [(id: String, crop: Data)] = []
-    for id in ids {
-      guard let faces = byPhoto[id], !faces.isEmpty else { continue }
-      withFaces.append(id)
-      for f in faces where !f.print.isEmpty {
-        prints.append(f.print)
-        owners.append((id, f.crop))
-      }
-    }
-    let people: [[String: Any]] = FaceIndex.group(prints).filter { $0.count >= FaceIndex.minGroup }.map { g in
+    let (withFaces, prints, keys, crops, groups) = cluster(ids)
+    let people: [[String: Any]] = groups.filter { $0.count >= FaceIndex.minGroup }.map { g in
       var seen = Set<String>()
-      let photos = g.map { owners[$0].id }.filter { seen.insert($0).inserted }
+      let photos = g.map { String(keys[$0].prefix { $0 != "#" }) }.filter { seen.insert($0).inserted }
       // Cover: the face nearest the group's average, i.e. the most typical shot of this person.
       let mean = g.reduce(into: [Float](repeating: 0, count: prints[g[0]].count)) { m, i in
         for k in m.indices { m[k] += prints[i][k] / Float(g.count) }
       }
       let cover = g.max { FaceIndex.similarity(prints[$0], mean) < FaceIndex.similarity(prints[$1], mean) }!
-      return ["cover": FlutterStandardTypedData(bytes: owners[cover].crop), "ids": photos]
+      return ["cover": FlutterStandardTypedData(bytes: crops[cover]), "ids": photos, "key": keys[cover],
+        "merged": g.contains { labels[keys[$0]] != nil }]
     }
     return ["withFaces": withFaces, "people": people]
   }
