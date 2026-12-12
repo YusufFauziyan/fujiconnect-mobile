@@ -1870,16 +1870,28 @@ class _PhotosScreenState extends State<PhotosScreen> with SingleTickerProviderSt
                       selectedSet: _selectedDriveIds,
                       onRefresh: _drive.refresh,
                       owned: driveOwned,
+                      // About 25% of the original (Google's resized copy, not the file): sharp at
+                      // preview size, a few hundred KB. The grid's thumbnail shows until it arrives.
                       previewBuilder: (id) {
                         final d = byId[id];
+                        final w = d?.exif.width, h = d?.exif.height;
+                        final side = w == null || h == null
+                            ? 1200
+                            : (math.max(w, h) * 0.25).round().clamp(600, 1600);
                         final small = d?.thumbUrl(400);
                         return Image.network(
-                          d?.thumbUrl(1600) ?? '',
+                          d?.thumbUrl(side) ?? '',
+                          width: MediaQuery.sizeOf(context).width * 0.85,
+                          fit: BoxFit.contain,
                           gaplessPlayback: true,
-                          // The grid's thumbnail stands in until the big one arrives.
                           loadingBuilder: (_, child, progress) => progress == null || small == null
                               ? child
-                              : Image.network(small, cacheWidth: 400, gaplessPlayback: true),
+                              : Image.network(
+                                  small,
+                                  cacheWidth: 400,
+                                  width: MediaQuery.sizeOf(context).width * 0.85,
+                                  fit: BoxFit.contain,
+                                ),
                           errorBuilder: (_, _, _) =>
                               Icon(Icons.broken_image_outlined, color: t.mutedForeground),
                         );
@@ -2053,15 +2065,28 @@ class _PhotosScreenState extends State<PhotosScreen> with SingleTickerProviderSt
                       groups: groups,
                       selectedSet: _selectedLocalIds,
                       onRefresh: _loadLocalGallery,
-                      previewBuilder: (id) => FutureBuilder<Uint8List>(
-                        future: _loadLocalAsset(id, maxSize: 1600),
-                        builder: (_, snap) => snap.hasData
-                            ? Image.memory(snap.data!, gaplessPlayback: true)
+                      // A 1200 px copy (about 25% of a phone photo), the grid thumbnail until then.
+                      previewBuilder: (id) {
+                        final width = MediaQuery.sizeOf(context).width * 0.85;
+                        final thumb = _thumbs.cached(id);
+                        final placeholder = thumb != null
+                            ? Image.memory(thumb, width: width, fit: BoxFit.contain)
                             : SizedBox.square(
-                                dimension: MediaQuery.sizeOf(context).width * 0.8,
+                                dimension: width,
                                 child: _LocalThumb(id: id, loader: _thumbs),
-                              ),
-                      ),
+                              );
+                        return FutureBuilder<Uint8List>(
+                          future: _loadLocalAsset(id, maxSize: 1200),
+                          builder: (_, snap) => snap.hasData
+                              ? Image.memory(
+                                  snap.data!,
+                                  width: width,
+                                  fit: BoxFit.contain,
+                                  gaplessPlayback: true,
+                                )
+                              : placeholder,
+                        );
+                      },
                       tileBuilder: (id) => ColoredBox(
                         color: t.muted,
                         child: _LocalThumb(
